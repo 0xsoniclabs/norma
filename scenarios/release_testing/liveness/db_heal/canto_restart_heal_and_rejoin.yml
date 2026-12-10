@@ -1,0 +1,128 @@
+Name: Liveness Canto Restart, Heal And Rejoin
+
+Description: >-
+  Runs counter, storage and bundle load across three validators with Canto
+  active from genesis, so every block is produced by the ledger. One
+  validator is restarted in place, another is SIGKILLed, healed and
+  restarted, and an observer joins late and syncs every block from genesis.
+  All of them must catch up with the network and end with sound state
+  databases serving the same logs and past state as the others.
+
+InitialNetworkRules:
+  Upgrades:
+    Sonic: true
+    Allegro: true
+    Brio: true
+    TransactionBundles: true
+    Canto: true
+  Blocks:
+    # Lowest value the client accepts; keeps blocks coming through any lull
+    # in the load.
+    MaxEmptyBlockSkipPeriod: 4s
+  Epochs:
+    # Short epochs, so the two-epoch outage stays well inside the deadline.
+    MaxEpochDuration: 20s
+
+Scenario:
+  # Quorum holder: 71% of the stake stays online throughout, above the 2/3
+  # needed, so block production never depends on the nodes under test.
+  - startNode: stable
+    type: validator
+    stake: 5_000_000
+
+  - startNode: restarted
+    type: validator
+    stake: 1_000_000
+
+  - startNode: frail
+    type: validator
+    stake: 1_000_000
+    extraArguments: "--statedb.checkpointinterval 1"
+
+  # Submitted through the stable node only, so none is sent to a node while
+  # it is down.
+  - runApp: counter
+    type: counter
+    users: 20
+    rate:
+      constant: 10
+    nodes: [stable]
+
+  # Each store transaction allocates 260 fresh slots, so the blocks a node
+  # replays are expensive rather than merely numerous.
+  - runApp: bulk
+    type: store
+    users: 5
+    rate:
+      constant: 0.5
+    nodes: [stable]
+
+  - runApp: all-of
+    type: allofbundle
+    users: 10
+    rate:
+      constant: 5
+    nodes: [stable]
+
+  - waitFor: 20s
+
+  # A clean stop and restart: the ledger has to reopen its state.
+  - stopSonic: restarted
+  - waitFor: 10s
+  - startNode: restarted
+    type: validator
+
+  - advanceEpoch
+  - waitFor: 10s
+
+  # SIGKILL: sonicd dies without flushing, leaving the database dirty.
+  - killSonic: frail
+
+  - checks:
+      - blocksProduced
+
+  # The outage: the network seals two epochs without the node.
+  - waitForEpoch
+  - waitForEpoch
+
+  # The restart is the assertion: the runner waits for the node to reach the
+  # network height and fails the step if it never gets there.
+  - healDb: frail
+  - startNode: frail
+    type: validator
+
+  - startNode: late
+    type: observer
+
+  - waitFor: 20s
+
+  - stopApp: counter
+  - stopApp: bulk
+  - stopApp: all-of
+
+  # The nodes that replayed blocks must pass sonictool check.
+  - stopSonic: restarted
+  - stopSonic: frail
+  - stopSonic: late
+  - checkDb: restarted
+    mode: live
+  - checkDb: restarted
+    mode: archive
+  - checkDb: frail
+    mode: live
+  - checkDb: frail
+    mode: archive
+  - checkDb: late
+    mode: live
+  - checkDb: late
+    mode: archive
+  - startNode: restarted
+    type: validator
+  - startNode: frail
+    type: validator
+  - startNode: late
+    type: observer
+
+  - checks:
+      - validatorsActive
+      - historicalState
