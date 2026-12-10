@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	freeze_registry "github.com/0xsoniclabs/sonic/gossip/blockproc/freeze/registry"
 	gas_subsidies_registry "github.com/0xsoniclabs/sonic/gossip/blockproc/subsidies/registry"
 	"github.com/0xsoniclabs/sonic/integration/makefakegenesis"
 	"github.com/0xsoniclabs/sonic/opera"
@@ -83,6 +84,14 @@ func GenerateJsonGenesis(
 			Name:    "SubsidiesRegistry",
 			Address: gas_subsidies_registry.GetAddress(),
 			Code:    registryCode,
+			Nonce:   1,
+		},
+		// Installed whatever the upgrades, so that a rules update can enable
+		// AccountFreeze later.
+		{
+			Name:    "FreezeRegistry",
+			Address: freeze_registry.GetAddress(),
+			Code:    freeze_registry.GetCode(),
 			Nonce:   1,
 		},
 	}
