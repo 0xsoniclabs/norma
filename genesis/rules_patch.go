@@ -205,10 +205,12 @@ type UpgradesPatch struct {
 	Sonic                        *bool `yaml:"Sonic,omitempty" json:"Sonic,omitempty"`
 	Allegro                      *bool `yaml:"Allegro,omitempty" json:"Allegro,omitempty"`
 	Brio                         *bool `yaml:"Brio,omitempty" json:"Brio,omitempty"`
+	Canto                        *bool `yaml:"Canto,omitempty" json:"Canto,omitempty"`
 	SingleProposerBlockFormation *bool `yaml:"SingleProposerBlockFormation,omitempty" json:"SingleProposerBlockFormation,omitempty"`
 	GasSubsidies                 *bool `yaml:"GasSubsidies,omitempty" json:"GasSubsidies,omitempty"`
 	TransactionBundles           *bool `yaml:"TransactionBundles,omitempty" json:"TransactionBundles,omitempty"`
 	TransactionPriorities        *bool `yaml:"TransactionPriorities,omitempty" json:"TransactionPriorities,omitempty"`
+	AccountFreeze                *bool `yaml:"AccountFreeze,omitempty" json:"AccountFreeze,omitempty"`
 }
 
 func ApplyNetworkRulesPatch(rules *opera.Rules, patch NetworkRulesPatch) error {

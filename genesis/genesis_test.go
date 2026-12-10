@@ -5,8 +5,10 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	freeze_registry "github.com/0xsoniclabs/sonic/gossip/blockproc/freeze/registry"
 	gas_subsidies_registry "github.com/0xsoniclabs/sonic/gossip/blockproc/subsidies/registry"
 	"github.com/0xsoniclabs/sonic/integration/makefakegenesis"
 	"github.com/0xsoniclabs/sonic/opera"
@@ -83,6 +85,45 @@ func TestGenerateJsonGenesis_InstallsTheRegistryOfTheOldestClient(t *testing.T) 
 				found = true
 			}
 			require.True(found, "no subsidies registry account in the generated genesis")
+		})
+	}
+}
+
+// TestGenerateJsonGenesis_InstallsTheFreezeRegistry_WhateverAccountFreeze
+// checks that the freeze registry is in every genesis, so that AccountFreeze
+// can be enabled later by a rules update.
+func TestGenerateJsonGenesis_InstallsTheFreezeRegistry_WhateverAccountFreeze(t *testing.T) {
+	tests := map[string]bool{
+		"off": false,
+		"on":  true,
+	}
+
+	for name, accountFreeze := range tests {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+
+			path := filepath.Join(t.TempDir(), "genesis.json")
+			rules := opera.FakeNetRules(opera.GetSonicUpgrades())
+			rules.Upgrades.AccountFreeze = accountFreeze
+			require.NoError(GenerateJsonGenesis(
+				path, []uint64{5_000_000}, &rules, []string{"2.3.0-dev"}))
+
+			content, err := os.ReadFile(path)
+			require.NoError(err)
+
+			var genesis struct {
+				Accounts []makefakegenesis.Account
+			}
+			require.NoError(json.Unmarshal(content, &genesis))
+
+			idx := slices.IndexFunc(genesis.Accounts,
+				func(account makefakegenesis.Account) bool {
+					return account.Address == freeze_registry.GetAddress()
+				})
+			require.NotEqual(-1, idx,
+				"no freeze registry account in the generated genesis")
+			require.Equal(freeze_registry.GetCode(),
+				[]byte(genesis.Accounts[idx].Code))
 		})
 	}
 }
