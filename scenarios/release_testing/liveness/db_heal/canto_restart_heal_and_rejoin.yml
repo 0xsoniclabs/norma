@@ -66,9 +66,12 @@ Scenario:
 
   - waitFor: 20s
 
-  # A clean stop and restart: the ledger has to reopen its state.
+  # A clean stop and restart: the ledger has to reopen its state. The others
+  # hold 6M of the 7M stake and must keep producing blocks meanwhile.
   - stopSonic: restarted
-  - waitFor: 10s
+  - checks:
+      - blocksProduced:
+          duration: 10s
   - startNode: restarted
     type: validator
 

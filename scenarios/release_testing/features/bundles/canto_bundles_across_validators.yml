@@ -1,11 +1,13 @@
 Name: Canto Bundles Across Validators
 
 Description: >-
-  With Canto active from genesis, every bundle runs inside a snapshot that is
-  reverted as a whole when the bundle fails. Four validators process
-  succeeding, subsidized and partly failing bundles next to plain counter
-  load, and must keep producing blocks and agree on the logs and past state
-  of all of them.
+  With Canto active from genesis, bundles are executed by Canto's bundle
+  runner in ledger-produced blocks. Four validators process succeeding,
+  subsidized and partly failing bundles next to plain counter load, and must
+  keep producing blocks and agree on the logs and past state of all of them.
+  The snapshot Canto adds around a bundle's root only changes the outcome
+  for a failing bare transaction root, which the candidate's pool rejects,
+  so this scenario does not exercise it.
 
 InitialNetworkRules:
   Upgrades:
@@ -46,7 +48,8 @@ Scenario:
       constant: 5
 
   # Reads its nonces from the chain while building bundles, so it cannot run
-  # at a high rate. Its failing steps exercise the reverting snapshot.
+  # at a high rate. A bundle that fails in its block is reverted by its
+  # group's own snapshot; the pool refuses most failing ones at admission.
   - runApp: failing
     type: failingbundle
     users: 5
