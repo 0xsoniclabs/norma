@@ -46,6 +46,7 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"ERC20": {
@@ -53,6 +54,7 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"Store": {
@@ -60,6 +62,7 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"Uniswap": {
@@ -67,12 +70,14 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"SmartAccount": {
 			availableInUpgrades: []string{
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"Transient": {
@@ -80,6 +85,7 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"SelfDestructOldContract": {
@@ -87,6 +93,7 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"SelfDestructNewContract": {
@@ -94,16 +101,19 @@ func TestGenerators(t *testing.T) {
 				"UPGRADES_SONIC",
 				"UPGRADES_ALLEGRO",
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"Ecdsa": {
 			availableInUpgrades: []string{
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 		"LargeContract": {
 			availableInUpgrades: []string{
 				"UPGRADES_BRIO",
+				"UPGRADES_CANTO",
 			},
 		},
 	}
@@ -112,6 +122,7 @@ func TestGenerators(t *testing.T) {
 		"UPGRADES_SONIC",
 		"UPGRADES_ALLEGRO",
 		"UPGRADES_BRIO",
+		"UPGRADES_CANTO",
 	} {
 		t.Run(upgrade, func(t *testing.T) {
 			// run local network of one node
@@ -152,6 +163,7 @@ func getCumulativeUpgrades(lastSupported string) driver.NetworkRules {
 	sonic := false
 	allegro := false
 	brio := false
+	canto := false
 
 	switch lastSupported {
 	case "UPGRADES_SONIC":
@@ -163,6 +175,11 @@ func getCumulativeUpgrades(lastSupported string) driver.NetworkRules {
 		sonic = true
 		allegro = true
 		brio = true
+	case "UPGRADES_CANTO":
+		sonic = true
+		allegro = true
+		brio = true
+		canto = true
 	}
 
 	return driver.NetworkRules{
@@ -170,6 +187,7 @@ func getCumulativeUpgrades(lastSupported string) driver.NetworkRules {
 			Sonic:   new(sonic),
 			Allegro: new(allegro),
 			Brio:    new(brio),
+			Canto:   new(canto),
 		},
 	}
 }

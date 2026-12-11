@@ -1,0 +1,62 @@
+Name: Release Rules Enable Canto
+
+Description: >-
+  Enables Canto by a rules update on a Brio network under load. Canto moves
+  block production to the ledger and runs every bundle inside a snapshot, so
+  the validators must switch together at the epoch boundary, then keep
+  producing blocks and agree on the logs and past state of the counter and
+  bundle load before and after it. No release implements Canto yet, so every
+  validator runs the candidate; the fork of v2.2.8 is covered by
+  canto_fork_v228_local.yml.
+
+InitialNetworkRules:
+  Upgrades:
+    Sonic: true
+    Allegro: true
+    Brio: true
+    TransactionBundles: true
+    Canto: false
+
+Scenario:
+  - startNode: validators
+    type: validator
+    instances: 3
+
+  - runApp: baseline
+    type: counter
+    users: 20
+    rate:
+      constant: 10
+
+  - runApp: all-of
+    type: allofbundle
+    users: 10
+    rate:
+      constant: 5
+
+  - waitFor: 20s
+
+  - updateRules:
+      Upgrades:
+        Canto: true
+
+  - waitForEpoch
+
+  - checks:
+      - blocksProduced:
+          tolerance: 10
+      - networkRules:
+          rules:
+            Upgrades:
+              Sonic: true
+              Allegro: true
+              Brio: true
+              TransactionBundles: true
+              Canto: true
+
+  - waitFor: 30s
+
+  - checks:
+      - blocksProduced:
+          tolerance: 10
+      - historicalState
