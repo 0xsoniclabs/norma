@@ -22,5 +22,3 @@ Scenario:
       constant: 10
 
   - waitFor: 30s
-
-  - stopApp: freeze

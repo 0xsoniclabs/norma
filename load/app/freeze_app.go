@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"math/big"
+	"time"
 
 	"github.com/0xsoniclabs/norma/driver/rpc"
 	contract "github.com/0xsoniclabs/norma/load/contracts/abi"
@@ -205,7 +206,11 @@ func (u *FreezeUser) generateTx() (*types.Transaction, error) {
 		tx, err = u.call(u.sender, u.app.token, u.app.erc20, 60_000,
 			"transferFrom", u.holder.address, recipient, big.NewInt(1))
 	case 3:
-		u.holder.nonce, err = u.client.NonceAt(context.Background(), u.holder.address, nil)
+		// Bounded, so a node that stops answering cannot block the generator
+		// from stopping.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		u.holder.nonce, err = u.client.NonceAt(ctx, u.holder.address, nil)
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get holder nonce; %w", err)
 		}
