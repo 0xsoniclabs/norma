@@ -118,7 +118,14 @@ var known = []string{"nonce too low", "bundle has already been processed"}
 // refused are the rejections no resubmission overcomes. Only bundles are
 // refused like this, and bundle apps take the nonces of each bundle from the
 // chain, so dropping one leaves no gap.
-var refused = []string{"invalid bundle transaction", "bundle is not executable", "approves no execution plan"}
+// refused are errors no retry can resolve. A frozen sender is one of them: only
+// another account can unfreeze it, and the generator would block its user.
+var refused = []string{
+	"invalid bundle transaction",
+	"bundle is not executable",
+	"approves no execution plan",
+	"account is frozen",
+}
 
 // hasAny tells whether the message of the error contains any of the given texts.
 func hasAny(err error, texts []string) bool {

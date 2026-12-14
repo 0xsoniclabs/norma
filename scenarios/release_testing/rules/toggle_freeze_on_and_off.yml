@@ -1,0 +1,64 @@
+Name: Toggle Account Freeze On And Off
+
+Description: >-
+  Enables AccountFreeze by a rules update while freeze traffic runs, then
+  disables it again. Transfers to frozen recipients succeed before the
+  enabling epoch and after the disabling one and revert in between, so
+  every validator must switch at the same epoch boundary.
+
+InitialNetworkRules:
+  Upgrades:
+    Sonic: true
+    Allegro: true
+    Brio: true
+    AccountFreeze: false
+
+Scenario:
+  - startNode: validators
+    type: validator
+    instances: 3
+
+  - runApp: freeze
+    type: freeze
+    users: 20
+    rate:
+      constant: 10
+
+  - waitFor: 15s
+
+  - updateRules:
+      Upgrades:
+        AccountFreeze: true
+
+  - waitForEpoch
+
+  - checks:
+      - blocksProduced:
+          tolerance: 10
+      - networkRules:
+          rules:
+            Upgrades:
+              AccountFreeze: true
+
+  - waitFor: 20s
+
+  - updateRules:
+      Upgrades:
+        AccountFreeze: false
+
+  - waitForEpoch
+
+  - checks:
+      - blocksProduced:
+          tolerance: 10
+      - networkRules:
+          rules:
+            Upgrades:
+              AccountFreeze: false
+
+  - waitFor: 15s
+
+  - stopApp: freeze
+
+  - checks:
+      - historicalState

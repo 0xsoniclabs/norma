@@ -1,0 +1,51 @@
+Name: Account Freeze Across Validators
+
+Description: >-
+  Four validators process freeze traffic next to a counter baseline. Which
+  transfers revert, and which transactions of frozen senders a block skips,
+  depends on the order of the freeze toggles and transfers within a block,
+  so every validator must reach the same blocks, logs and past state.
+
+InitialNetworkRules:
+  Upgrades:
+    Sonic: true
+    Allegro: true
+    Brio: true
+    AccountFreeze: true
+
+Scenario:
+  - startNode: validators
+    type: validator
+    instances: 4
+
+  - runApp: baseline
+    type: counter
+    users: 20
+    rate:
+      constant: 10
+
+  - runApp: freeze
+    type: freeze
+    users: 40
+    rate:
+      constant: 20
+
+  # A few fast users, whose holder sends and is frozen within one block, so
+  # that blocks skip a frozen sender's transaction rather than the pool
+  # refusing it.
+  - runApp: frozen-senders
+    type: freeze
+    users: 2
+    rate:
+      constant: 10
+
+  - waitFor: 60s
+
+  - stopApp: frozen-senders
+  - stopApp: freeze
+  - stopApp: baseline
+
+  - checks:
+      - blocksProduced:
+          tolerance: 10
+      - historicalState
