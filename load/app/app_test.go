@@ -29,6 +29,7 @@ import (
 	"github.com/0xsoniclabs/norma/driver/network/local"
 	"github.com/0xsoniclabs/norma/genesis"
 	"github.com/0xsoniclabs/norma/load/app"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/stretchr/testify/require"
 )
@@ -216,6 +217,78 @@ func TestGenerators_Subsidies(t *testing.T) {
 	subsidiesApp, err := app.NewSubsidiesApplication(appCtx, 0, 0)
 	require.NoError(t, err, "failed to create subsidies application")
 	testGenerator(t, subsidiesApp, appCtx)
+}
+
+func TestGenerators_Freeze(t *testing.T) {
+	rules := driver.NetworkRules{
+		Upgrades: &genesis.UpgradesPatch{
+			AccountFreeze: new(true),
+		},
+	}
+	net, err := local.NewLocalLegacyNetwork(t.Context(), &driver.NetworkConfig{
+		Validators:   driver.DefaultValidators(t.Name()),
+		NetworkRules: rules,
+	})
+	require.NoError(t, err, "failed to create new local network")
+	t.Cleanup(func() {
+		require.NoError(t, net.Shutdown(), "failed to shutdown network")
+	})
+
+	primaryAccount, err := app.NewAccount(0, PrivateKey, FakeNetworkID)
+	require.NoError(t, err, "failed to create primary account")
+	appCtx, err := app.NewContext(context.Background(), net, primaryAccount, rules)
+	require.NoError(t, err, "failed to create application context")
+
+	freezeApp, err := app.NewApplication("freeze", appCtx, 0, 0)
+	require.NoError(t, err, "failed to create freeze application")
+	users, err := freezeApp.CreateUsers(appCtx, 1)
+	require.NoError(t, err, "failed to create users")
+
+	// Sent one at a time, so each sees the freezes before it: recipients 0..3
+	// are frozen by transactions 4, 14, 24 and 34, and the holder by 9 and 29
+	// and unfrozen by 19 and 39. Moves to or from a frozen account revert; the
+	// frozen holder's own transactions are refused, or dropped if the pool
+	// had not seen the freeze yet.
+	reverted := []int{8, 12, 16, 17, 20, 21, 25, 26, 28, 30, 32, 35, 36, 37}
+	refused := []int{13, 18, 33, 38}
+	var holder common.Address
+	next, stop := iter.Pull2(users[0].Transactions())
+	defer stop()
+	for i := range 40 {
+		tx, err, _ := next()
+		require.NoError(t, err, "failed to generate transaction %d", i)
+		err = appCtx.GetClient().SendTransaction(t.Context(), tx)
+		if slices.Contains(refused, i) {
+			var senderErr error
+			holder, senderErr = types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx)
+			require.NoError(t, senderErr)
+			if err != nil {
+				require.ErrorContains(t, err, "account is frozen", "transaction %d", i)
+			}
+			continue
+		}
+		require.NoError(t, err, "failed to send transaction %d", i)
+		receipt, err := appCtx.GetReceipt(tx.Hash())
+		require.NoError(t, err, "failed to get receipt of transaction %d", i)
+		want := types.ReceiptStatusSuccessful
+		if slices.Contains(reverted, i) {
+			want = types.ReceiptStatusFailed
+		}
+		require.Equal(t, want, receipt.Status, "status of transaction %d", i)
+	}
+
+	// Executing a refused transaction would have added to this count.
+	received, err := freezeApp.GetReceivedTransactions(appCtx.GetClient())
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), received,
+		"token moves 1, 2, 3, 6, 7, 11, 22, 23, 27 and 31 succeed")
+
+	// Including a refused transaction, even as reverted, would have used a
+	// nonce of the holder: it only used its approval and transactions 3, 8,
+	// 23 and 28.
+	nonce, err := appCtx.GetClient().NonceAt(t.Context(), holder, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), nonce, "nonce of the holder")
 }
 
 func testGenerator(t *testing.T, app app.Application, ctxt app.AppContext) {

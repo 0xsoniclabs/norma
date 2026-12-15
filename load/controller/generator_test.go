@@ -50,6 +50,7 @@ func TestSubmit_SendsTheTransactionUntilTheNetworkDecides_WhenItIsRejected(t *te
 		},
 		"bundle not executable": {answers: []error{full, errors.New("bundle is not executable")}},
 		"bundle invalid":        {answers: []error{errors.New("invalid bundle transaction\nroot")}},
+		"sender frozen":         {answers: []error{errors.New("account is frozen: 0x01 cannot send transactions")}},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {

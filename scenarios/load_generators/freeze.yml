@@ -1,0 +1,24 @@
+Name: Account Freeze Load Test
+Description: >-
+  Runs the freeze load generator against a single validator. Its users pay
+  native S and ERC-20 tokens to recipients they keep freezing and unfreezing,
+  so a share of the transfers reverts.
+
+InitialNetworkRules:
+  Upgrades:
+    Sonic: true
+    Allegro: true
+    Brio: true
+    AccountFreeze: true
+
+Scenario:
+  - startNode: validator
+    type: validator
+
+  - runApp: freeze
+    type: freeze
+    users: 10
+    rate:
+      constant: 10
+
+  - waitFor: 30s
