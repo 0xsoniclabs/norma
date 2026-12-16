@@ -178,9 +178,12 @@ node and one for the driver, copies the binary and your working tree to the
 driver VM (including uncommitted changes, which the Sonic images are built
 from), and runs `norma run --hosts` on it. The driver starts each node on a VM of its own,
 which the node keeps when it restarts, and generates the load and monitors the
-nodes from inside the run's network, as it would locally. Your terminal is
-connected to the remote run: `--tui` shows the remote TUI, and Ctrl-C or `q`
-stops the run as it would locally.
+nodes from inside the run's network, as it would locally. Your terminal shows
+the remote run's output, or its TUI with `--tui`, and Ctrl-C or `q` stops the
+run as it would locally. The run lives in a tmux session on the driver VM, so
+it goes on when the SSH connection drops, such as when your machine sleeps;
+Norma reconnects and resumes the output where it stopped. It gives up, and
+tears the run down, after 10 minutes without reaching the driver VM.
 
 `norma run --hosts hosts.json` is the same on any machines with a Docker
 daemon the driver can reach, listed as

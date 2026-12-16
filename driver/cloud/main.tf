@@ -49,7 +49,8 @@ locals {
   subnet_cidr = "10.0.0.0/20"
 
   # Puts Docker and /opt/norma on the local SSD, installs Docker and starts
-  # it with the extra arguments given, then marks the VM ready.
+  # it with the extra arguments given, and tmux, which keeps the run going
+  # when the caller's connection drops; then marks the VM ready.
   startup_script = <<-EOT
     #!/bin/bash
     set -euo pipefail
@@ -67,6 +68,7 @@ locals {
     ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock DOCKERD_ARGS
     CONF
     curl -fsSL https://get.docker.com | sh
+    apt-get install -y -q tmux
     systemctl daemon-reload && systemctl restart docker
     touch /ready
   EOT

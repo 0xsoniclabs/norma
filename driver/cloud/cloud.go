@@ -21,6 +21,7 @@ package cloud
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -55,6 +56,11 @@ var (
 	readyTimeout    = 10 * time.Minute
 	pollInterval    = 10 * time.Second
 	teardownTimeout = 20 * time.Minute
+	// reconnectTimeout is how long the driver VM may be out of reach before
+	// a run gives up on it.
+	reconnectTimeout = 10 * time.Minute
+	// stopTimeout is how long an interrupted scenario has to stop.
+	stopTimeout = 2 * time.Minute
 	// gcloudCallTimeout bounds each call of the leftover check.
 	gcloudCallTimeout = 2 * time.Minute
 )
@@ -70,7 +76,15 @@ var requiredPermissions = []string{
 const (
 	remoteRoot = "/opt/norma"
 	remoteOut  = remoteRoot + "/out"
+	remoteLog  = remoteRoot + "/run.log"
+	remoteExit = remoteRoot + "/exit-code"
 )
+
+// keepAlive makes ssh notice a dead connection within a minute, such as
+// after the caller's machine slept.
+var keepAlive = []string{"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"}
+
+const keepAliveWindow = time.Minute
 
 // Config describes one cloud run.
 type Config struct {
@@ -85,7 +99,8 @@ type Config struct {
 	OutputDir string
 	// RunFlags are passed on to `norma run` on the VM.
 	RunFlags []string
-	// TTY connects the remote run to a terminal, as `--tui` needs.
+	// TTY connects the remote run to a terminal, as `--tui` needs. The run
+	// goes on when the connection drops; Run reconnects to it.
 	TTY bool
 	// Root is the Norma repository copied to the VM. Each run keeps its
 	// Terraform state and logs in Root/cloud-runs/<run-id>.
@@ -136,8 +151,10 @@ type run struct {
 	cfg       Config
 	id, name  string
 	dir       string
-	created   bool // the VM and its network may exist
-	scenarios bool // the scenario started on the VM
+	created   bool     // the VM and its network may exist
+	scenarios bool     // the scenario started on the VM
+	pid       string   // of the shell running the scenario on the VM
+	out       *counter // the output of the scenario shown so far
 }
 
 func (r *run) execute(ctx context.Context) error {
@@ -207,19 +224,89 @@ func (r *run) execute(ctx context.Context) error {
 		"-o", remoteOut, "--timeout", r.cfg.Plan.Timeout.String(),
 		"--hosts", remoteRoot + "/hosts.json"}, r.cfg.RunFlags...)
 	args = append(args, remoteRoot+"/scenario/"+filepath.Base(scenario))
-	var sshFlags []string
-	if r.cfg.TTY {
-		sshFlags = []string{"-t"}
+	command := "cd " + remoteRoot + " && " + shellJoin(args)
+	if !r.cfg.TTY {
+		command += " > " + remoteLog + " 2>&1"
 	}
-	cmd := r.ssh(ctx, "cd "+remoteRoot+" && "+shellJoin(args), sshFlags...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = r.cfg.Stdin, r.cfg.Stdout, r.cfg.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-	cmd.WaitDelay = 30 * time.Second
+	command += "; echo $? > " + remoteExit
+	slog.Info("starting the scenario on the driver VM")
 	r.scenarios = true
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("the scenario failed on the VM: %w", err)
+	pid, err := r.ssh(ctx, "sudo tmux new-session -d -s norma -P -F '#{pane_pid}' "+shellJoin([]string{command})).Output()
+	if err != nil {
+		return fmt.Errorf("failed to start the scenario: %w", err)
 	}
-	return nil
+	r.pid = strings.TrimSpace(string(pid))
+
+	err = r.follow(ctx)
+	if ctx.Err() == nil {
+		return err
+	}
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
+	slog.Info("stopping the scenario on the driver VM")
+	if err := r.ssh(stopCtx, "sudo tmux send-keys -t norma C-c").Run(); err != nil {
+		slog.Warn("failed to stop the scenario", "error", err)
+	} else if err := r.follow(stopCtx); stopCtx.Err() != nil {
+		slog.Warn("the scenario did not stop in time", "error", err)
+	}
+	return fmt.Errorf("the scenario failed on the VM: %w", ctx.Err())
+}
+
+// follow shows the output of the scenario running on the driver VM until it
+// ends, and reconnects when the connection drops. Without a terminal it
+// resumes the output where it stopped; with one it reattaches to the TUI.
+func (r *run) follow(ctx context.Context) error {
+	if r.out == nil {
+		r.out = &counter{Writer: cmp.Or[io.Writer](r.cfg.Stdout, io.Discard)}
+	}
+	var downSince time.Time
+	for {
+		var cmd *exec.Cmd
+		if r.cfg.TTY {
+			cmd = r.ssh(ctx, "sudo tmux attach -t norma", append(keepAlive, "-t")...)
+			cmd.Stdin, cmd.Stdout = r.cfg.Stdin, r.cfg.Stdout
+		} else {
+			cmd = r.ssh(ctx, fmt.Sprintf("sudo tail -c +%d --pid=%s -F %s", r.out.n+1, r.pid, remoteLog), keepAlive...)
+			cmd.Stdout = r.out
+		}
+		cmd.Stderr = r.cfg.Stderr
+		start := time.Now()
+		followErr := cmd.Run()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A dead connection fails the follow within the keep-alive window.
+		if followErr == nil || time.Since(start) > keepAliveWindow {
+			downSince = time.Time{}
+		}
+
+		out, checkErr := r.ssh(ctx, fmt.Sprintf("cat %s 2>/dev/null || (sudo tmux has-session -t norma 2>/dev/null "+
+			"&& echo running) || echo gone", remoteExit)).Output()
+		status := strings.TrimSpace(string(out))
+		switch {
+		case checkErr == nil && status != "running" && (r.cfg.TTY || followErr == nil):
+			if status != "0" {
+				return fmt.Errorf("the scenario failed on the VM: exit status %s", status)
+			}
+			return nil
+		case checkErr == nil && status == "running":
+			downSince = time.Time{}
+		case downSince.IsZero():
+			downSince = time.Now()
+		}
+		if !downSince.IsZero() && time.Since(downSince) > reconnectTimeout {
+			return fmt.Errorf("lost the connection to the driver VM for %s: %w",
+				reconnectTimeout, errors.Join(followErr, checkErr))
+		}
+		if followErr != nil || checkErr != nil {
+			slog.Warn("the connection to the driver VM dropped; reconnecting", "error", errors.Join(followErr, checkErr))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 // teardown collects the results and deletes everything the run created.
@@ -599,6 +686,18 @@ func pipe(from, to *exec.Cmd) error {
 		return fmt.Errorf("%w: %s", err, bytes.TrimSpace(fromErr.Bytes()))
 	}
 	return nil
+}
+
+// counter counts the bytes written through it.
+type counter struct {
+	io.Writer
+	n int64
+}
+
+func (c *counter) Write(p []byte) (int, error) {
+	n, err := c.Writer.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // shellJoin quotes args for a POSIX shell.

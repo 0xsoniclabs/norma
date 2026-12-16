@@ -76,8 +76,8 @@ func runCloud(ctx *cli.Context) error {
 	if ctx.Args().Len() != 1 {
 		return fmt.Errorf("requires one scenario file or directory as argument")
 	}
-	tty := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
-	if ctx.Bool(tuiFlag.Name) && !tty {
+	tui := ctx.Bool(tuiFlag.Name)
+	if tui && (!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd()))) {
 		return fmt.Errorf("--%s needs a terminal", tuiFlag.Name)
 	}
 	root, err := docker.ResolveBuildRoot(".")
@@ -108,7 +108,7 @@ func runCloud(ctx *cli.Context) error {
 		Scenario:  ctx.Args().First(),
 		OutputDir: ctx.String(outputDirectory.Name),
 		RunFlags:  flags,
-		TTY:       tty,
+		TTY:       tui,
 		Root:      root,
 		Stdin:     os.Stdin,
 		Stdout:    os.Stdout,

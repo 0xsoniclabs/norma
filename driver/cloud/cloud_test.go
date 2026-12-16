@@ -40,6 +40,7 @@ func TestRun_DeletesEverything_WhenTheRunEnds(t *testing.T) {
 		wantErr       string
 		wantDestroys  int
 		wantCollected bool
+		wantStop      bool
 	}{
 		"the scenario passes": {
 			wantDestroys:  1,
@@ -47,7 +48,7 @@ func TestRun_DeletesEverything_WhenTheRunEnds(t *testing.T) {
 		},
 		"the scenario fails": {
 			env:           map[string]string{"FAKE_RUN_RC": "3"},
-			wantErr:       "the scenario failed on the VM",
+			wantErr:       "the scenario failed on the VM: exit status 3",
 			wantDestroys:  1,
 			wantCollected: true,
 		},
@@ -57,6 +58,7 @@ func TestRun_DeletesEverything_WhenTheRunEnds(t *testing.T) {
 			wantErr:       "the scenario failed on the VM",
 			wantDestroys:  1,
 			wantCollected: true,
+			wantStop:      true,
 		},
 		"the VM never answers": {
 			env:          map[string]string{"FAKE_READY_SLEEP": "30"},
@@ -98,6 +100,7 @@ func TestRun_DeletesEverything_WhenTheRunEnds(t *testing.T) {
 			require.NoFileExists(t, filepath.Join(fake, "exists"), "resources are left")
 			calls := fakeCalls(t, fake)
 			require.Equal(t, test.wantDestroys, countPrefix(calls, "terraform", " destroy "))
+			require.Equal(t, test.wantStop, countPrefix(calls, "ssh", "tmux send-keys -t norma C-c") == 1)
 			hosts, err := filepath.Glob(filepath.Join(cfg.Root, "cloud-runs", "*", "hosts.json"))
 			require.NoError(t, err)
 			require.Len(t, hosts, 1)
@@ -171,24 +174,25 @@ func TestRun_CreatesNothing_WhenTheRunIsRefused(t *testing.T) {
 }
 
 func TestRun_PassesTheRunFlagsOn_WhenTheyNeedQuoting(t *testing.T) {
-	prefix := "ssh cd /opt/norma && sudo ./build/norma run --skip-report-rendering -o /opt/norma/out --timeout 10m0s " +
-		"--hosts /opt/norma/hosts.json "
+	prefix := "tmux cd /opt/norma && sudo ./build/norma run --skip-report-rendering -o /opt/norma/out " +
+		"--timeout 10m0s --hosts /opt/norma/hosts.json "
+	toLog := " > /opt/norma/run.log 2>&1; echo $? > /opt/norma/exit-code"
 	tests := map[string]struct {
 		flags []string
 		tty   bool
 		want  string
 	}{
 		"no flags": {
-			want: prefix + "/opt/norma/scenario/s.yml",
+			want: prefix + "/opt/norma/scenario/s.yml" + toLog,
 		},
 		"a value with spaces and quotes": {
 			flags: []string{"--label", "it's mine"},
-			want:  prefix + `--label 'it'\''s mine' /opt/norma/scenario/s.yml`,
+			want:  prefix + `--label 'it'\''s mine' /opt/norma/scenario/s.yml` + toLog,
 		},
 		"a terminal": {
 			flags: []string{"--tui"},
 			tty:   true,
-			want:  prefix + "--tui /opt/norma/scenario/s.yml [tty]",
+			want:  prefix + "--tui /opt/norma/scenario/s.yml; echo $? > /opt/norma/exit-code",
 		},
 	}
 	for name, test := range tests {
@@ -202,13 +206,73 @@ func TestRun_PassesTheRunFlagsOn_WhenTheyNeedQuoting(t *testing.T) {
 			require.NoError(t, err)
 			var runs []string
 			for _, call := range fakeCalls(t, fake) {
-				if strings.Contains(call, "norma run") {
+				if strings.HasPrefix(call, "tmux ") {
 					runs = append(runs, call)
 				}
 			}
 			require.Equal(t, []string{test.want}, runs)
 		})
 	}
+}
+
+func TestRun_ShowsTheWholeOutput_WhenTheConnectionDrops(t *testing.T) {
+	tests := map[string]struct {
+		tty         bool
+		drops       int
+		checkFails  int
+		wantOut     string
+		wantAttachs int
+	}{
+		"it never drops": {
+			wantOut: "output of the run\n",
+		},
+		"it drops twice": {
+			drops:   2,
+			wantOut: "output of the run\n",
+		},
+		"the VM is out of reach for a while": {
+			drops:      1,
+			checkFails: 2,
+			wantOut:    "output of the run\n",
+		},
+		"the TUI drops": {
+			tty:         true,
+			drops:       2,
+			wantOut:     "tui\n",
+			wantAttachs: 3,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			fake := useFakeCloud(t, requiredPermissions)
+			t.Setenv("FAKE_RUN_SLEEP", "0.3")
+			require.NoError(t, os.WriteFile(filepath.Join(fake, "drops"), []byte(strconv.Itoa(test.drops)), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(fake, "check-fails"),
+				[]byte(strconv.Itoa(test.checkFails)), 0o644))
+			cfg := testConfig(t)
+			var out strings.Builder
+			cfg.TTY, cfg.Stdout = test.tty, &out
+
+			collected, err := Run(t.Context(), cfg)
+
+			require.NoError(t, err)
+			require.Equal(t, test.wantOut, out.String())
+			require.Len(t, collected, 1)
+			require.Equal(t, test.wantAttachs, countPrefix(fakeCalls(t, fake), "ssh sudo tmux attach", "[tty]"))
+		})
+	}
+}
+
+func TestRun_GivesUp_WhenTheVMStaysOutOfReach(t *testing.T) {
+	fake := useFakeCloud(t, requiredPermissions)
+	t.Setenv("FAKE_RUN_SLEEP", "30")
+	require.NoError(t, os.WriteFile(filepath.Join(fake, "drops"), []byte("1000"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(fake, "check-fails"), []byte("1000"), 0o644))
+
+	_, err := Run(t.Context(), testConfig(t))
+
+	require.ErrorContains(t, err, "lost the connection to the driver VM")
+	require.NoFileExists(t, filepath.Join(fake, "exists"), "resources are left")
 }
 
 func TestRun_CreatesNothing_WhenNormaDoesNotBuild(t *testing.T) {
@@ -279,9 +343,14 @@ func useFakeCloud(t *testing.T, granted []string) string {
 	}))
 	t.Cleanup(server.Close)
 	oldIAM, oldRegion, oldTimeout, oldInterval := iamURL, regionURL, readyTimeout, pollInterval
+	oldReconnect, oldStop := reconnectTimeout, stopTimeout
 	iamURL, regionURL = server.URL+"/iam/%s", server.URL+"/regions/%s/%s"
 	readyTimeout, pollInterval = time.Second, 10*time.Millisecond
-	t.Cleanup(func() { iamURL, regionURL, readyTimeout, pollInterval = oldIAM, oldRegion, oldTimeout, oldInterval })
+	reconnectTimeout, stopTimeout = 300*time.Millisecond, 5*time.Second
+	t.Cleanup(func() {
+		iamURL, regionURL, readyTimeout, pollInterval = oldIAM, oldRegion, oldTimeout, oldInterval
+		reconnectTimeout, stopTimeout = oldReconnect, oldStop
+	})
 	return dir
 }
 
@@ -332,11 +401,14 @@ for a in "$@"; do
 done
 `
 
-// fakeGcloud records the commands run over ssh, plays a VM that hangs for
-// FAKE_READY_SLEEP seconds when asked whether it is ready, runs the scenario
-// (exiting with FAKE_RUN_RC, or sleeping FAKE_RUN_SLEEP seconds) and produces
-// one norma_data directory, and lists the VM while it exists.
+// fakeGcloud records the commands run over ssh and plays the VM. It hangs
+// for FAKE_READY_SLEEP seconds when asked whether it is ready. It runs the
+// scenario in the background, which writes run.log and ends after
+// FAKE_RUN_SLEEP seconds with FAKE_RUN_RC, and produces one norma_data
+// directory. Following the run fails as often as "drops" says, and checking
+// on it as often as "check-fails" says. It lists the VM while it exists.
 const fakeGcloud = `#!/bin/sh
+take() { n=$(cat "$FAKE_DIR/$1" 2>/dev/null || echo 0); [ "$n" -gt 0 ] && echo $((n - 1)) > "$FAKE_DIR/$1"; }
 if [ "$1" = auth ]; then echo token; exit 0; fi
 if [ "$2" = ssh ]; then
   cmd=""; tty=""; prev=""
@@ -349,9 +421,27 @@ if [ "$2" = ssh ]; then
   case "$cmd" in
     "test -f /ready")
       if [ -n "$FAKE_READY_SLEEP" ]; then exec sleep "$FAKE_READY_SLEEP"; fi ;;
-    *"norma run"*)
-      if [ -n "$FAKE_RUN_SLEEP" ]; then exec sleep "$FAKE_RUN_SLEEP"; fi
-      exit "${FAKE_RUN_RC:-0}" ;;
+    *"tmux new-session"*)
+      eval "set -- $cmd"; for a; do run="$a"; done
+      echo "tmux $run" >> "$FAKE_DIR/calls"
+      printf 'output of the run\n' > "$FAKE_DIR/run.log"
+      (sleep "${FAKE_RUN_SLEEP:-0}"; echo "${FAKE_RUN_RC:-0}" > "$FAKE_DIR/exit-code") > /dev/null 2>&1 &
+      echo $! | tee "$FAKE_DIR/run.pid" ;;
+    *"tail -c"*)
+      off=${cmd#*tail -c +}; off=${off%% *}
+      if take drops; then tail -c +"$off" "$FAKE_DIR/run.log" | head -c 4; exit 255; fi
+      while [ ! -f "$FAKE_DIR/exit-code" ]; do sleep 0.05; done
+      exec tail -c +"$off" "$FAKE_DIR/run.log" ;;
+    *"tmux attach"*)
+      if take drops; then exit 255; fi
+      while [ ! -f "$FAKE_DIR/exit-code" ]; do sleep 0.05; done
+      echo tui ;;
+    *"exit-code 2>/dev/null"*)
+      if take check-fails; then exit 255; fi
+      cat "$FAKE_DIR/exit-code" 2>/dev/null || echo running ;;
+    *"send-keys"*)
+      kill "$(cat "$FAKE_DIR/run.pid")" 2>/dev/null
+      echo 130 > "$FAKE_DIR/exit-code" ;;
     *"tar --exclude"*)
       mkdir -p "$FAKE_DIR/remote/norma_data_eval_1_42"
       echo csv > "$FAKE_DIR/remote/norma_data_eval_1_42/measurements.csv"
