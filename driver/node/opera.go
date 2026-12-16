@@ -530,13 +530,29 @@ func provideNodeFiles(ctx context.Context, container *docker.Container, genesisP
 	return nil
 }
 
+// keptLogsDirEnv names a directory where nodes without a configured logs
+// directory keep their logs instead of deleting them, so CI can archive the
+// logs of a failed test.
+const keptLogsDirEnv = "NORMA_NODE_LOGS_DIR"
+
 // resolveLogsDir determines where the client's output is written on the
 // host. When the config names a directory (the scenario's output
 // directory) the logs are placed there and survive teardown, which is the
-// whole point of keeping them; temporary is true only for the unconfigured
-// fallback, whose directory the caller registers for cleanup.
+// whole point of keeping them; otherwise they go to a fresh directory under
+// keptLogsDirEnv, also kept, or else to a temporary one, the only case
+// reported as temporary so that the caller registers it for cleanup.
 func resolveLogsDir(config *OperaNodeConfig) (dir string, temporary bool, err error) {
 	if config.LogsDir == "" {
+		if kept := os.Getenv(keptLogsDirEnv); kept != "" {
+			if err := os.MkdirAll(kept, 0755); err != nil {
+				return "", false, fmt.Errorf("failed to create logs dir %s: %w", kept, err)
+			}
+			dir, err = os.MkdirTemp(kept, "norma-node-logs-*")
+			if err != nil {
+				return "", false, fmt.Errorf("failed to create logs dir: %w", err)
+			}
+			return dir, false, nil
+		}
 		dir, err = os.MkdirTemp("", "norma-node-logs-*")
 		if err != nil {
 			return "", false, fmt.Errorf("failed to create logs dir: %w", err)
