@@ -734,6 +734,7 @@ func TestResolveLogsDir_UsesConfiguredDirectoryAndKeepsIt(t *testing.T) {
 }
 
 func TestResolveLogsDir_FallsBackToTemporaryDirectory(t *testing.T) {
+	t.Setenv(keptLogsDirEnv, "")
 	dir, temporary, err := resolveLogsDir(&OperaNodeConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -746,6 +747,21 @@ func TestResolveLogsDir_FallsBackToTemporaryDirectory(t *testing.T) {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		t.Errorf("fallback logs dir was not created: %v", err)
 	}
+}
+
+func TestResolveLogsDir_KeepsLogsInTheEnvDirectory_WhenNoneIsConfigured(t *testing.T) {
+	kept := filepath.Join(t.TempDir(), "node-logs")
+	t.Setenv(keptLogsDirEnv, kept)
+
+	first, temporary, err := resolveLogsDir(&OperaNodeConfig{})
+	require.NoError(t, err)
+	require.False(t, temporary, "kept logs must not be cleaned up")
+	require.Equal(t, kept, filepath.Dir(first))
+	require.DirExists(t, first)
+
+	second, _, err := resolveLogsDir(&OperaNodeConfig{})
+	require.NoError(t, err)
+	require.NotEqual(t, first, second, "each node needs its own directory")
 }
 
 // A shared file name ends up on a container command line, so anything that

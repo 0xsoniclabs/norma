@@ -100,7 +100,7 @@ norma:
 	go build -o $(BUILD_DIR)/norma ./driver/norma
 
 test: pull-hello-world-image pull-alpine-image build-r-renderer-image
-	go test ./... -v -timeout 30m
+	NORMA_NODE_LOGS_DIR=$(BUILD_DIR)/node-logs go test ./... -v -timeout 30m
 
 clean:
 	rm -rvf $(CURDIR)/build

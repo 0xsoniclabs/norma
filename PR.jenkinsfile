@@ -14,6 +14,7 @@ pipeline {
     environment {
         DOCKER_API_VERSION = 1.45
         GOMEMLIMIT = goMemLimit()
+        NORMA_NODE_LOGS_DIR = "${env.WORKSPACE}/build/node-logs"
     }
 
     stages {
@@ -58,6 +59,9 @@ pipeline {
     post {
         always {
             sh 'go run ./driver/norma purge'
+        }
+        failure {
+            archiveArtifacts artifacts: 'build/node-logs/**', allowEmptyArchive: true
         }
     }
 }
