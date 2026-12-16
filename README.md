@@ -66,6 +66,16 @@ Alternatively use
 go run ./driver/norma
 ```
 
+By default, all nodes run on the local Docker daemon. `norma run --hosts
+hosts.json` runs each node on a machine of its own instead, listed as
+`[{"name": ..., "ip": ..., "docker": "tcp://<ip>:2375"}]`. Norma builds or
+pulls the images locally and copies them to each machine's daemon; the nodes
+use their machine's network and are reached at its IP. A node keeps its
+machine when it restarts, and a node continuing from another's data volume
+goes to that volume's machine. A host with `"validator": true` or `false` is
+reserved for validators or for the other nodes. The daemons have no TLS, so
+they must be reachable only by the machine running Norma.
+
 
 # Developer Information
 
