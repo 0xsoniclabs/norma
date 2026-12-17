@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/0xsoniclabs/carmen/go v0.0.0-20260925152836-62f625a466a9
-	github.com/0xsoniclabs/sonic v0.0.0-20261210122739-f1bed670695a
+	github.com/0xsoniclabs/sonic v0.0.0-20261215144805-4eabd435cac1
 	github.com/Fantom-foundation/lachesis-base v0.0.0-20240116072301-a75735c4ef00
 	github.com/distribution/reference v0.6.0
 	github.com/docker/docker v27.3.1+incompatible
