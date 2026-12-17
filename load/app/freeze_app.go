@@ -223,7 +223,7 @@ func (u *FreezeUser) generateTx() (*types.Transaction, error) {
 			recipients := uint64(len(freezeRecipients))
 			target, frozen = freezeRecipients[i%recipients], (i/recipients)%2 == 0
 		}
-		tx, err = u.call(u.sender, registry.GetAddress(), u.app.registry, 60_000, "setFrozen", target, frozen)
+		tx, err = u.call(u.sender, registry.GetAddress(), u.app.registry, 120_000, "setFrozen", target, frozen)
 	}
 	if err == nil {
 		u.built++

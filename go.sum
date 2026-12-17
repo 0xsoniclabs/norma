@@ -2,8 +2,8 @@ github.com/0xsoniclabs/carmen/go v0.0.0-20260925152836-62f625a466a9 h1:WYwujM8CA
 github.com/0xsoniclabs/carmen/go v0.0.0-20260925152836-62f625a466a9/go.mod h1:hqRaE66FNXefSgAj5VU/8Lmr2YCq00/c6N7sF5HJD20=
 github.com/0xsoniclabs/go-ethereum v0.0.0-20261120094246-1d388d218ec0 h1:QSHfu9jKp2IMOFJu0NUHC1UXss+3L1JADfBUjDKAoQg=
 github.com/0xsoniclabs/go-ethereum v0.0.0-20261120094246-1d388d218ec0/go.mod h1:UgurD1+WJErJiVUBGQM9Q2wP+BwxsY7c15uAveKQ2YE=
-github.com/0xsoniclabs/sonic v0.0.0-20261210122739-f1bed670695a h1:1TmPur4L1Qd/PP9SbvnqhMpTGgR+fFEnYlu2yAgmDkM=
-github.com/0xsoniclabs/sonic v0.0.0-20261210122739-f1bed670695a/go.mod h1:1Yee2O3tpC8LZ1E8mWRaP9TSEKCceSupRr0VKuKLHx8=
+github.com/0xsoniclabs/sonic v0.0.0-20261215144805-4eabd435cac1 h1:OL2Avu7D0g8g/4fIiec5IAm6rcvgs9WoVzuVva3h81Q=
+github.com/0xsoniclabs/sonic v0.0.0-20261215144805-4eabd435cac1/go.mod h1:2CdMF7anS7505H99b+4IW0/VF2s03ygeXXRWFysH4oY=
 github.com/0xsoniclabs/tosca v0.0.0-20261120122000-57789c2642fd h1:USk7rv7fTWH5U2YhXLbYCpCIaeHH/sa8RlIb9FPHVFM=
 github.com/0xsoniclabs/tosca v0.0.0-20261120122000-57789c2642fd/go.mod h1:WiYXn1u0nKFSX3PSOi/0GJcAD4/BA5dBKDkz7tZ3uyA=
 github.com/0xsoniclabs/tracy v0.0.0-20251027125423-00a5ab7968fb h1:mb6rPN+DpA/N2QWrQrLQEG2uzrYgy061PPauifstXNM=
