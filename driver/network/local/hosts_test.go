@@ -31,8 +31,10 @@ import (
 )
 
 func TestLocalNetwork_Place_GivesEachNodeAHostOfItsOwn_WhenHostsAreConfigured(t *testing.T) {
+	// A placement with remove set removes the node instead of placing it.
 	type placement struct {
 		label, volume string
+		remove        bool
 		wantIP        string
 		wantErr       string
 	}
@@ -44,28 +46,46 @@ func TestLocalNetwork_Place_GivesEachNodeAHostOfItsOwn_WhenHostsAreConfigured(t 
 		"a node keeps its host when it starts again": {
 			{label: "a", wantIP: "10.0.0.1"},
 			{label: "b", wantIP: "10.0.0.2"},
+			{label: "a", remove: true},
 			{label: "a", wantIP: "10.0.0.1"},
 		},
 		"a data volume brings a later node to its host": {
 			{label: "a", volume: "v", wantIP: "10.0.0.1"},
 			{label: "b", wantIP: "10.0.0.2"},
+			{label: "a", remove: true},
 			{label: "c", volume: "v", wantIP: "10.0.0.1"},
 		},
 		"a node keeps its host when it starts again on a new data volume": {
 			{label: "a", wantIP: "10.0.0.1"},
 			{label: "b", wantIP: "10.0.0.2"},
+			{label: "a", remove: true},
 			{label: "a", volume: "v", wantIP: "10.0.0.1"},
 		},
 		"a node without a free host is refused": {
 			{label: "a", wantIP: "10.0.0.1"},
 			{label: "b", wantIP: "10.0.0.2"},
-			{label: "c", wantErr: "node c needs a host, but all 2 are taken"},
+			{label: "c", wantIP: "10.0.0.3"},
+			{label: "d", wantErr: "node d needs a host, but all 3 are taken"},
+		},
+		"a node is refused its data volume while another node runs on its host": {
+			{label: "a", volume: "v", wantIP: "10.0.0.1"},
+			{label: "c", volume: "v", wantErr: "node c needs data volume v on host 10.0.0.1, where node a runs"},
+		},
+		"a node takes a free host when another node runs on its earlier one": {
+			{label: "a", volume: "v", wantIP: "10.0.0.1"},
+			{label: "a", remove: true},
+			{label: "b", volume: "v", wantIP: "10.0.0.1"},
+			{label: "a", wantIP: "10.0.0.2"},
 		},
 	}
 	for name, placements := range tests {
 		t.Run(name, func(t *testing.T) {
-			net := newPlacementTestNetwork("10.0.0.1", "10.0.0.2")
+			net := newPlacementTestNetwork("10.0.0.1", "10.0.0.2", "10.0.0.3")
 			for _, p := range placements {
+				if p.remove {
+					net.release(p.label)
+					continue
+				}
 				config := &node.OperaNodeConfig{Label: p.label}
 				if p.volume != "" {
 					config.DataVolume = &p.volume
@@ -86,32 +106,65 @@ func TestLocalNetwork_Place_GivesEachNodeAHostOfItsOwn_WhenHostsAreConfigured(t 
 }
 
 func TestLocalNetwork_Place_TakesAHostReservedForTheKindOfNode_WhenHostsAreReserved(t *testing.T) {
+	// A placement with remove set removes the node instead of placing it.
 	type placement struct {
 		label, volume string
 		validator     bool
+		remove        bool
 		wantIP        string
 		wantErr       string
 	}
-	tests := map[string][]placement{
+	// reservations holds the Validator field of each host, nil for a host
+	// either kind of node may use.
+	type fixture struct {
+		reservations []*bool
+		placements   []placement
+	}
+	reserved := []*bool{new(true), new(false), new(true)}
+	tests := map[string]fixture{
 		"each kind takes its own hosts in order": {
-			{label: "rpc", wantIP: "10.0.0.2"},
-			{label: "val-0", validator: true, wantIP: "10.0.0.1"},
-			{label: "val-1", validator: true, wantIP: "10.0.0.3"},
+			reservations: reserved,
+			placements: []placement{
+				{label: "rpc", wantIP: "10.0.0.2"},
+				{label: "val-0", validator: true, wantIP: "10.0.0.1"},
+				{label: "val-1", validator: true, wantIP: "10.0.0.3"},
+			},
 		},
 		"a kind without a free host is refused": {
-			{label: "rpc-0", wantIP: "10.0.0.2"},
-			{label: "rpc-1", wantErr: "node rpc-1 needs a host, but all 3 are taken"},
+			reservations: reserved,
+			placements: []placement{
+				{label: "rpc-0", wantIP: "10.0.0.2"},
+				{label: "rpc-1", wantErr: "node rpc-1 needs a host, but all 3 are taken"},
+			},
 		},
 		"a validator is refused the data of a node on a host it may not use": {
-			{label: "rpc", volume: "v", wantIP: "10.0.0.2"},
-			{label: "val", volume: "v", validator: true, wantErr: "node val has its data on host"},
+			reservations: reserved,
+			placements: []placement{
+				{label: "rpc", volume: "v", wantIP: "10.0.0.2"},
+				{label: "rpc", remove: true},
+				{label: "val", volume: "v", validator: true, wantErr: "node val has its data on host"},
+			},
+		},
+		"a node takes a host reserved for its kind before an unreserved one": {
+			reservations: []*bool{nil, new(true), nil},
+			placements: []placement{
+				{label: "val", validator: true, wantIP: "10.0.0.2"},
+				{label: "rpc", wantIP: "10.0.0.1"},
+				{label: "val-1", validator: true, wantIP: "10.0.0.3"},
+			},
 		},
 	}
-	for name, placements := range tests {
+	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			net := newPlacementTestNetwork("10.0.0.1", "10.0.0.2", "10.0.0.3")
-			net.hosts[0].Validator, net.hosts[1].Validator, net.hosts[2].Validator = new(true), new(false), new(true)
-			for _, p := range placements {
+			for i, reservation := range test.reservations {
+				net.hosts[i].Validator = reservation
+			}
+			for _, p := range test.placements {
+				if p.remove {
+					net.release(p.label)
+					continue
+				}
 				config := &node.OperaNodeConfig{Label: p.label}
 				if p.volume != "" {
 					config.DataVolume = &p.volume
@@ -199,7 +252,11 @@ func TestLocalNetwork_RunsEachNodeOnAHostOfItsOwn_WhenHostsAreConfigured(t *test
 }
 
 func newPlacementTestNetwork(ips ...string) *LocalNetwork {
-	net := &LocalNetwork{placement: map[string]*host{}, volumes: map[string]*docker.Client{}}
+	net := &LocalNetwork{
+		placement: map[string]*host{},
+		occupant:  map[*host]string{},
+		volumes:   map[string]*docker.Client{},
+	}
 	for _, ip := range ips {
 		net.hosts = append(net.hosts, &host{Host: driver.Host{Name: ip, IP: ip}, client: &docker.Client{}})
 	}

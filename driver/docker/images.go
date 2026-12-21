@@ -31,6 +31,7 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/pkg/jsonmessage"
 )
 
 // sonicRepositoryURL is the canonical remote source used when building
@@ -170,14 +171,20 @@ func (c *Client) copyImageFromLocal(ctx context.Context, ref string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load image %s into %s: %w", ref, c.host, err)
 	}
-	// The load completes as its response is read; errors are reported in it.
-	_, err = io.Copy(io.Discard, resp.Body)
+	// The load completes as its response is read; Docker reports a failed
+	// load in the response, after answering the request with success.
+	err = jsonmessage.DisplayJSONMessagesStream(resp.Body, io.Discard, 0, false, nil)
 	_ = resp.Body.Close()
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to load image %s into %s: %w", ref, c.host, err)
 	}
-	if _, _, err := c.cli.ImageInspectWithRaw(ctx, ref); err != nil {
+	// An older build keeps the tag if the load failed unreported.
+	have, _, err := c.cli.ImageInspectWithRaw(ctx, ref)
+	if err != nil {
 		return fmt.Errorf("image %s is missing in %s after loading it: %w", ref, c.host, err)
+	}
+	if have.ID != want.ID {
+		return fmt.Errorf("image %s in %s is %s after loading it, not the local %s", ref, c.host, have.ID, want.ID)
 	}
 	return nil
 }

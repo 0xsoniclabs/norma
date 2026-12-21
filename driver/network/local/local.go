@@ -71,9 +71,12 @@ type LocalNetwork struct {
 
 	// hosts are the machines nodes run on, one each, when the network is
 	// configured with hosts. placement records the host each node label
-	// and each "volume <name>" took. Guarded by nodesMutex.
+	// and each "volume <name>" took, and occupant the label of the node
+	// on each host from its placement until its removal. Guarded by
+	// nodesMutex.
 	hosts     []*host
 	placement map[string]*host
+	occupant  map[*host]string
 
 	// volumes holds the Docker volumes created for the data volumes of the
 	// scenario, and the daemon each is on, removed on Shutdown. Guarded by
@@ -183,6 +186,7 @@ func NewLocalNetwork(ctx context.Context, config *driver.NetworkConfig) (*LocalN
 		id:             fmt.Sprintf("norma_%d", rand.Int()),
 		hosts:          hosts,
 		placement:      map[string]*host{},
+		occupant:       map[*host]string{},
 		config:         *config,
 		primaryAccount: primaryAccount,
 		nodes:          map[driver.NodeID]*node.OperaNode{},
@@ -392,6 +396,7 @@ func (n *LocalNetwork) createNode(ctx context.Context, nodeConfig *node.OperaNod
 	}
 	if nodeConfig.HostIP != "" {
 		if err := client.WaitReady(ctx, hostReadyTimeout); err != nil {
+			n.release(nodeConfig.Label)
 			return nil, err
 		}
 	}
@@ -400,6 +405,7 @@ func (n *LocalNetwork) createNode(ctx context.Context, nodeConfig *node.OperaNod
 	if nodeConfig.GenesisFile != "" {
 		prepared, err := node.CreateOperaDockerNode(ctx, client, n.network, nodeConfig)
 		if err != nil {
+			n.release(nodeConfig.Label)
 			return nil, err
 		}
 		// Keyed by label until ReconnectNode re-keys it by enode ID.
@@ -412,6 +418,7 @@ func (n *LocalNetwork) createNode(ctx context.Context, nodeConfig *node.OperaNod
 
 	node, err := node.StartOperaDockerNode(ctx, client, n.network, nodeConfig)
 	if err != nil {
+		n.release(nodeConfig.Label)
 		return nil, fmt.Errorf("failed to start opera docker; %v", err)
 	}
 	if err := n.addNodeIntoNetwork(ctx, node); err != nil {
@@ -521,6 +528,7 @@ func (n *LocalNetwork) RemoveNode(ctx context.Context, node driver.Node) error {
 	removed := n.nodes[id]
 	delete(n.nodes, id)
 	delete(n.suspended, node)
+	n.releaseLocked(node.GetLabel())
 	// A prepared node is still keyed by its label: it never had peers.
 	if id == "" || id == driver.NodeID(node.GetLabel()) {
 		n.nodesMutex.Unlock()
@@ -970,18 +978,45 @@ type host struct {
 }
 
 // freeHost returns the first host no node took that may run a validator, or
-// a node that is not one, or nil if there is none.
+// a node that is not one, or nil if there is none. A host reserved for that
+// kind of node comes before an unreserved one, which either kind may need.
 func (n *LocalNetwork) freeHost(validator bool) *host {
 	taken := map[*host]bool{}
 	for _, h := range n.placement {
 		taken[h] = true
 	}
+	for h := range n.occupant {
+		taken[h] = true
+	}
+	var unreserved *host
 	for _, h := range n.hosts {
-		if !taken[h] && (h.Validator == nil || *h.Validator == validator) {
+		switch {
+		case taken[h]:
+		case h.Validator == nil:
+			if unreserved == nil {
+				unreserved = h
+			}
+		case *h.Validator == validator:
 			return h
 		}
 	}
-	return nil
+	return unreserved
+}
+
+// release frees the host of the node with the given label for other nodes.
+func (n *LocalNetwork) release(label string) {
+	n.nodesMutex.Lock()
+	defer n.nodesMutex.Unlock()
+	n.releaseLocked(label)
+}
+
+// releaseLocked is release for a caller holding nodesMutex.
+func (n *LocalNetwork) releaseLocked(label string) {
+	for h, occupant := range n.occupant {
+		if occupant == label {
+			delete(n.occupant, h)
+		}
+	}
 }
 
 // hostReadyTimeout bounds the wait for a host's Docker daemon, which a fresh
@@ -991,19 +1026,32 @@ const hostReadyTimeout = 10 * time.Minute
 // place chooses the daemon a node runs on and records the node's data
 // volume on it. On hosts, each node gets one to itself, and keeps it: a node
 // that restarts, or a later node continuing from the same data volume, goes
-// back to the host that has its data.
+// back to the host that has its data. A host runs one node at a time, so a
+// node whose data is on a host another node runs on is refused, and a node
+// whose earlier host another node took gets a free one.
 func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, error) {
 	n.nodesMutex.Lock()
 	defer n.nodesMutex.Unlock()
 	client := n.docker
 	if len(n.hosts) > 0 {
 		validator := config.ValidatorId != nil && *config.ValidatorId > 0
+		busy := func(h *host) bool {
+			occupant, ok := n.occupant[h]
+			return ok && occupant != config.Label
+		}
 		var h *host
 		if config.DataVolume != nil {
 			h = n.placement["volume "+*config.DataVolume]
+			if h != nil && busy(h) {
+				return nil, fmt.Errorf("node %s needs data volume %s on host %s, where node %s runs",
+					config.Label, *config.DataVolume, h.Name, n.occupant[h])
+			}
 		}
 		if h == nil {
 			h = n.placement[config.Label]
+			if h != nil && busy(h) {
+				h = nil
+			}
 		}
 		if h == nil {
 			if h = n.freeHost(validator); h == nil {
@@ -1016,6 +1064,7 @@ func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, erro
 				config.Label, h.Name)
 		}
 		n.placement[config.Label] = h
+		n.occupant[h] = config.Label
 		if config.DataVolume != nil {
 			n.placement["volume "+*config.DataVolume] = h
 		}
