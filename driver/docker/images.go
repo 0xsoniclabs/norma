@@ -25,11 +25,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/pkg/jsonmessage"
 )
@@ -158,7 +161,7 @@ func (c *Client) copyImageFromLocal(ctx context.Context, ref string) error {
 		return fmt.Errorf("failed to inspect local image %s: %w", ref, err)
 	}
 	// A tag left on the host by an earlier run may name an older build.
-	if have, _, err := c.cli.ImageInspectWithRaw(ctx, ref); err == nil && have.ID == want.ID {
+	if have, _, err := c.cli.ImageInspectWithRaw(ctx, ref); err == nil && sameBuild(have, want) {
 		return nil
 	}
 	slog.Info("copying image to remote docker", "image", ref, "host", c.host)
@@ -183,10 +186,20 @@ func (c *Client) copyImageFromLocal(ctx context.Context, ref string) error {
 	if err != nil {
 		return fmt.Errorf("image %s is missing in %s after loading it: %w", ref, c.host, err)
 	}
-	if have.ID != want.ID {
-		return fmt.Errorf("image %s in %s is %s after loading it, not the local %s", ref, c.host, have.ID, want.ID)
+	if !sameBuild(have, want) {
+		return fmt.Errorf("image %s in %s is not the local build after loading it", ref, c.host)
 	}
 	return nil
+}
+
+// sameBuild reports whether two daemons hold the same build of an image. The
+// image ID cannot tell: a daemon with the containerd image store gives an
+// image another ID than one with the classic store. The creation time, the
+// layers and the configuration, which make up the build, are the same in both.
+func sameBuild(a, b types.ImageInspect) bool {
+	return a.Created == b.Created &&
+		slices.Equal(a.RootFS.Layers, b.RootFS.Layers) &&
+		reflect.DeepEqual(a.Config, b.Config)
 }
 
 // ensured holds the images ensured by this process, by imageKey.

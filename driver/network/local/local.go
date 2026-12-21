@@ -1030,6 +1030,8 @@ const hostReadyTimeout = 10 * time.Minute
 // node whose data is on a host another node runs on is refused, and a node
 // whose earlier host another node took gets a free one.
 func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, error) {
+	// The label the node is removed by, as CreateOperaDockerNode sets it.
+	config.Label = node.NormalizeLabel(config.Label)
 	n.nodesMutex.Lock()
 	defer n.nodesMutex.Unlock()
 	client := n.docker

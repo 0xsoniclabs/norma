@@ -187,6 +187,12 @@ func StartOperaDockerNode(
 	return node, nil
 }
 
+// NormalizeLabel returns the label a node is known by, which has no slashes
+// or underscores.
+func NormalizeLabel(label string) string {
+	return strings.NewReplacer("/", "-", "_", "-").Replace(label)
+}
+
 // CreateOperaDockerNode creates a new OperaNode in a Docker container and
 // initializes its data directory, leaving the client stopped. The node is
 // not connected to the network yet; starting its client is what joins it.
@@ -196,9 +202,7 @@ func CreateOperaDockerNode(
 	dn *docker.Network,
 	config *OperaNodeConfig,
 ) (*OperaNode, error) {
-	// avoid slashes and underscores in labels
-	config.Label = strings.ReplaceAll(config.Label, "/", "-")
-	config.Label = strings.ReplaceAll(config.Label, "_", "-")
+	config.Label = NormalizeLabel(config.Label)
 	if !NamePattern.MatchString(config.Label) {
 		return nil, fmt.Errorf("invalid label for node: '%v'", config.Label)
 	}

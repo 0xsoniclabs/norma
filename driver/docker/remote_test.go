@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/0xsoniclabs/norma/driver/docker/dindtest"
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,7 +56,44 @@ func TestClient_EnsureImage_CopiesTheLocalImage_WhenTheRemoteDaemonLacksThatBuil
 
 			require.NoError(t, remote.EnsureImage(t.Context(), "alpine"))
 
-			require.Equal(t, imageID(t, ""), imageID(t, endpoint))
+			require.Equal(t, imageBuild(t, ""), imageBuild(t, endpoint))
+		})
+	}
+}
+
+func TestSameBuild_TellsBuildsApart_WhateverTheirImageIDs(t *testing.T) {
+	build := func(change func(*types.ImageInspect)) types.ImageInspect {
+		image := types.ImageInspect{
+			ID:      "sha256:classic",
+			Created: "2026-12-21T10:00:00Z",
+			RootFS:  types.RootFS{Layers: []string{"sha256:a", "sha256:b"}},
+			Config:  &container.Config{},
+		}
+		image.Config.Cmd = []string{"sonicd"}
+		change(&image)
+		return image
+	}
+	tests := map[string]struct {
+		change func(*types.ImageInspect)
+		want   bool
+	}{
+		"another image store gave it another ID": {
+			change: func(i *types.ImageInspect) { i.ID = "sha256:containerd" },
+			want:   true,
+		},
+		"it was built at another time": {
+			change: func(i *types.ImageInspect) { i.Created = "2026-12-21T11:00:00Z" },
+		},
+		"it has other layers": {
+			change: func(i *types.ImageInspect) { i.RootFS.Layers = []string{"sha256:a", "sha256:c"} },
+		},
+		"it runs another command": {
+			change: func(i *types.ImageInspect) { i.Config.Cmd = []string{"sh"} },
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, test.want, sameBuild(build(func(*types.ImageInspect) {}), build(test.change)))
 		})
 	}
 }
@@ -133,9 +172,11 @@ func newClientAt(t *testing.T, endpoint string) *Client {
 
 // imageID returns the ID of alpine on the daemon at endpoint, or on the
 // local one when endpoint is empty.
-func imageID(t *testing.T, endpoint string) string {
+// imageBuild describes the build of alpine on a daemon as sameBuild compares
+// it, which, unlike its ID, is the same whatever image store the daemon uses.
+func imageBuild(t *testing.T, endpoint string) string {
 	t.Helper()
-	args := []string{"image", "inspect", "-f", "{{.Id}}", "alpine"}
+	args := []string{"image", "inspect", "-f", "{{.Created}} {{json .RootFS.Layers}} {{json .Config}}", "alpine"}
 	if endpoint != "" {
 		args = append([]string{"-H", endpoint}, args...)
 	}
