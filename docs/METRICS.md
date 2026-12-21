@@ -7,8 +7,10 @@ Norma observes the network while a scenario runs and writes what it measures to 
 Every line of `measurements.csv` is one measurement, and all metrics share the
 same columns:
 ```
-| Metric | Network | Node | App | Time | Block | Workers | Value |
+| Run | Metric | Network | Node | App | Time | Block | Workers | Value |
 ```
+* `Run`: the run's label, from `--label`, or `eval_<unix time>` without it.
+  It tells apart the runs a comparison report (`norma diff`) combines.
 * `Metric`: the name of the metric.
 * `Network`: the network name, currently always the same.
 * `Node`: the node the measurement belongs to, if any.

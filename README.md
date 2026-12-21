@@ -85,6 +85,7 @@ A scenario is a list of steps that run one after the other:
 ```yaml
 Name: Liveness Blackout Recovery After Quorum Loss
 Description: Block production halts when quorum is lost.
+DisableEndChecks: true # the network ends halted
 Scenario:
   - startNode: validator-majority
     type: validator
