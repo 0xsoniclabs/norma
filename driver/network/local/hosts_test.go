@@ -196,6 +196,38 @@ func TestLocalNetwork_Place_TakesAHostReservedForTheKindOfNode_WhenHostsAreReser
 	}
 }
 
+func TestCheckHosts_RefusesAMachineListedTwice_WhenHostsShareAnIPOrEndpoint(t *testing.T) {
+	a := driver.Host{Name: "a", IP: "10.0.0.1", Docker: "tcp://10.0.0.1:2375"}
+	b := driver.Host{Name: "b", IP: "10.0.0.2", Docker: "tcp://10.0.0.2:2375"}
+	tests := map[string]struct {
+		hosts   []driver.Host
+		wantErr string
+	}{
+		"each machine once": {
+			hosts: []driver.Host{a, b},
+		},
+		"the same ip": {
+			hosts:   []driver.Host{a, {Name: "b", IP: a.IP, Docker: b.Docker}},
+			wantErr: "hosts a and b have the same ip 10.0.0.1",
+		},
+		"the same docker endpoint": {
+			hosts:   []driver.Host{a, {Name: "b", IP: b.IP, Docker: a.Docker}},
+			wantErr: "hosts a and b have the same docker endpoint tcp://10.0.0.1:2375",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := checkHosts(test.hosts)
+
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestLocalNetwork_Place_UsesTheLocalDaemon_WhenNoHostsAreConfigured(t *testing.T) {
 	local := &docker.Client{}
 	net := newPlacementTestNetwork()

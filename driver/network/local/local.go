@@ -151,6 +151,9 @@ func NewLocalLegacyNetwork(
 }
 
 func NewLocalNetwork(ctx context.Context, config *driver.NetworkConfig) (*LocalNetwork, error) {
+	if err := checkHosts(config.Hosts); err != nil {
+		return nil, err
+	}
 	client, err := docker.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create docker client; %v", err)
@@ -1017,6 +1020,23 @@ func (n *LocalNetwork) releaseLocked(label string) {
 			delete(n.occupant, h)
 		}
 	}
+}
+
+// checkHosts refuses a machine listed twice, by its IP or its Docker
+// endpoint: each entry counts as a host of its own, so two nodes would share
+// the machine's network and their fixed ports.
+func checkHosts(hosts []driver.Host) error {
+	ips, endpoints := map[string]string{}, map[string]string{}
+	for _, h := range hosts {
+		if other, ok := ips[h.IP]; ok {
+			return fmt.Errorf("hosts %s and %s have the same ip %s", other, h.Name, h.IP)
+		}
+		if other, ok := endpoints[h.Docker]; ok {
+			return fmt.Errorf("hosts %s and %s have the same docker endpoint %s", other, h.Name, h.Docker)
+		}
+		ips[h.IP], endpoints[h.Docker] = h.Name, h.Name
+	}
+	return nil
 }
 
 // hostReadyTimeout bounds the wait for a host's Docker daemon, which a fresh
