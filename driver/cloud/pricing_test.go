@@ -17,6 +17,8 @@
 package cloud
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -112,4 +114,47 @@ func TestNewPlan_Fails_WhenItCannotBePriced(t *testing.T) {
 			require.ErrorContains(t, err, test.wantErr)
 		})
 	}
+}
+
+func TestNewPlan_ExpectsNoMoreThanTheWorstCase_WhenTheTimeoutCutsTheRunShort(t *testing.T) {
+	plan, err := NewPlan(parser.Estimate{Hosts: 2, Duration: time.Hour}, "", "", "", time.Minute)
+	require.NoError(t, err)
+
+	require.LessOrEqual(t, plan.ExpectedCost, plan.WorstCaseCost)
+	require.InDelta(t, plan.WorstCaseCost*(setupTime+time.Minute).Hours()/plan.TTL.Hours(), plan.ExpectedCost, 1e-9)
+}
+
+func TestEstimateFiles_CountsTheHostsOfTheLargestScenario_WhateverTheirOrder(t *testing.T) {
+	fourValidators := writeScenario(t, "  - startNode: val\n    type: validator\n    instances: 4\n")
+	validatorAndRPC := writeScenario(t, "  - startNode: val\n    type: validator\n  - startNode: rpc\n    type: rpc\n")
+	tests := map[string][]string{
+		"four validators first": {fourValidators, validatorAndRPC},
+		"four validators last":  {validatorAndRPC, fourValidators},
+	}
+	for name, files := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := EstimateFiles(files)
+
+			require.NoError(t, err)
+			require.Equal(t, 5, got.Hosts)
+			require.Equal(t, 1, got.RPCHosts)
+		})
+	}
+}
+
+func TestEstimateFiles_RefusesAScenario_WhenTheRunnerWouldRefuseIt(t *testing.T) {
+	invalid := writeScenario(t, "  - startNode: val\n    type: validator\n  - waitFor: -1h\n")
+
+	_, err := EstimateFiles([]string{invalid})
+
+	require.ErrorContains(t, err, "waitFor requires a positive duration")
+}
+
+// writeScenario writes a scenario of the given steps and returns its path.
+func writeScenario(t *testing.T, steps string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s.yml")
+	content := "Name: n\nDescription: d\nDisableEndChecks: true\nScenario:\n" + steps
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	return path
 }

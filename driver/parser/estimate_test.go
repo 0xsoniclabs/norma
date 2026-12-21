@@ -84,6 +84,16 @@ func TestEstimate_CountsTheHostsNodesTakePlacedOnePerMachine_WhenNodesComeAndGo(
 				"  - stopNode: a\n  - startNode: b\n    dataVolume: v\n",
 			want: 2, wantRPC: 1,
 		},
+		"a node started again on a new data volume keeps its host": {
+			steps: "  - startNode: val\n    type: validator\n  - startNode: obs\n" +
+				"  - stopNode: obs\n  - startNode: obs\n    dataVolume: v\n",
+			want: 2, wantRPC: 1,
+		},
+		"a node whose host another node took gets a new one": {
+			steps: "  - startNode: val\n    type: validator\n  - startNode: a\n    dataVolume: v\n" +
+				"  - stopNode: a\n  - startNode: b\n    dataVolume: v\n  - startNode: a\n",
+			want: 3, wantRPC: 2,
+		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -95,6 +105,36 @@ func TestEstimate_CountsTheHostsNodesTakePlacedOnePerMachine_WhenNodesComeAndGo(
 			require.NoError(t, err)
 			require.Equal(t, test.want, got.Hosts)
 			require.Equal(t, test.wantRPC, got.RPCHosts)
+		})
+	}
+}
+
+func TestEstimate_WaitsForEpochsOfTheNewDuration_WhenUpdateRulesChangesIt(t *testing.T) {
+	update := "  - updateRules:\n      Epochs:\n        MaxEpochDuration: 60s\n"
+	tests := map[string]struct {
+		steps string
+		want  time.Duration
+	}{
+		"the epoch running at the update ends after the old duration": {
+			steps: update + "  - waitForEpoch\n  - waitForEpoch\n",
+			want:  stepTimes["startNode"] + defaultStepTime + 20*time.Second + 60*time.Second,
+		},
+		"an advanced epoch ends the old duration": {
+			steps: update + "  - advanceEpoch\n  - waitForEpoch\n",
+			want:  stepTimes["startNode"] + defaultStepTime + stepTimes["advanceEpoch"] + 60*time.Second,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			scenario, err := ParseBytes([]byte("Name: n\nDescription: d\nDisableEndChecks: true\n" +
+				"InitialNetworkRules:\n  Epochs:\n    MaxEpochDuration: 20s\n" +
+				"Scenario:\n  - startNode: val\n    type: validator\n" + test.steps))
+			require.NoError(t, err)
+
+			got, err := scenario.Estimate()
+
+			require.NoError(t, err)
+			require.Equal(t, test.want, got.Duration)
 		})
 	}
 }

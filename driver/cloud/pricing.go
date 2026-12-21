@@ -90,7 +90,7 @@ type Plan struct {
 func EstimateFiles(files []string) (parser.Estimate, error) {
 	var res parser.Estimate
 	for _, file := range files {
-		scenario, err := parser.ParseFile(file)
+		scenario, err := parser.CheckFile(file)
 		if err != nil {
 			return parser.Estimate{}, fmt.Errorf("%s: %w", file, err)
 		}
@@ -101,8 +101,9 @@ func EstimateFiles(files []string) (parser.Estimate, error) {
 		res.Duration += est.Duration
 		res.PeakNodes = max(res.PeakNodes, est.PeakNodes)
 		res.PeakApps = max(res.PeakApps, est.PeakApps)
+		validatorHosts := max(res.Hosts-res.RPCHosts, est.Hosts-est.RPCHosts)
 		res.RPCHosts = max(res.RPCHosts, est.RPCHosts)
-		res.Hosts = res.RPCHosts + max(res.Hosts-res.RPCHosts, est.Hosts-est.RPCHosts)
+		res.Hosts = validatorHosts + res.RPCHosts
 		res.Uncalibrated = append(res.Uncalibrated, est.Uncalibrated...)
 	}
 	return res, nil
@@ -144,7 +145,8 @@ func NewPlan(est parser.Estimate, nodeMachineType, rpcMachineType, driverMachine
 	disks := vms * (bootDiskGB*bootDiskGBMonth + localSSDGB*localSSDGBMonth) / hoursPerMonth
 	hourly := p.DriverMachine.Hourly + float64(p.Hosts-p.RPCHosts)*p.NodeMachine.Hourly +
 		float64(p.RPCHosts)*p.RPCMachine.Hourly + disks
-	p.ExpectedCost = (setupTime + est.Duration).Hours() * hourly
+	// The scenario stops at the timeout, and the VMs at the latest at TTL.
+	p.ExpectedCost = min(setupTime+min(est.Duration, p.Timeout), p.TTL).Hours() * hourly
 	p.WorstCaseCost = p.TTL.Hours() * hourly
 	return p, nil
 }
