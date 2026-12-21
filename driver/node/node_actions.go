@@ -159,19 +159,11 @@ func (n *OperaNode) Initialize(ctx context.Context) (err error) {
 		return fmt.Errorf("failed to write password file: %w", err)
 	}
 
-	// Network latency simulation via tc netem.
+	// Network latency simulation via tc netem. A node on its host's network
+	// also clears any delay an earlier run left on the host.
 	latency := n.config.NetworkConfig.RoundTripTime / 2
-	if latency > 0 {
-		// Every interface the node talks through, which excludes Docker's
-		// own when the container shares the host's network.
-		tcCmd := fmt.Sprintf(
-			"for dev in $(ls /sys/class/net); do"+
-				" case $dev in lo|docker*|veth*|br-*) continue;; esac;"+
-				" tc qdisc replace dev $dev root netem delay %v || exit 1;"+
-				" done", latency)
-		cmd := []string{"sh", "-c", tcCmd}
-		if _, err := n.container.ExecWithOptions(ctx, cmd,
-			docker.ExecOptions{LogName: "tc-setup"}); err != nil {
+	if latency > 0 || n.config.HostIP != "" {
+		if err := n.setLatency(ctx, latency); err != nil {
 			return fmt.Errorf("failed to configure network latency: %w", err)
 		}
 	}
@@ -183,6 +175,21 @@ func (n *OperaNode) Initialize(ctx context.Context) (err error) {
 // container. The content is passed via an environment variable rather than
 // interpolated into the shell command, so quotes and newlines in it cannot
 // alter the command.
+// setLatency delays the traffic of every interface the node talks through,
+// which excludes Docker's own when the container shares the host's network.
+// A zero latency removes the delay.
+func (n *OperaNode) setLatency(ctx context.Context, latency time.Duration) error {
+	tc := "tc qdisc del dev $dev root 2>/dev/null"
+	if latency > 0 {
+		tc = fmt.Sprintf("tc qdisc replace dev $dev root netem delay %v || exit 1", latency)
+	}
+	script := "for dev in $(ls /sys/class/net); do" +
+		" case $dev in lo|docker*|veth*|br-*) continue;; esac; " + tc + "; done; true"
+	_, err := n.container.ExecWithOptions(ctx, []string{"sh", "-c", script},
+		docker.ExecOptions{LogName: "tc-setup"})
+	return err
+}
+
 func (n *OperaNode) writeContainerFile(
 	ctx context.Context,
 	path string,

@@ -19,6 +19,8 @@ package main
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -80,6 +82,61 @@ func TestDumpNodeLogs_BoundedForRunningNode(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("dumpNodeLogs blocked on a running node's follow stream")
 	}
+}
+
+func TestReadHosts_ReturnsTheListedHosts_WhenEachHasNameIPAndEndpoint(t *testing.T) {
+	tests := map[string]struct {
+		content string
+		want    []driver.Host
+		wantErr string
+	}{
+		"hosts with and without a reservation": {
+			content: `[{"name": "a", "ip": "10.0.0.3", "docker": "tcp://10.0.0.3:2375", "validator": true},
+				{"name": "b", "ip": "10.0.0.4", "docker": "tcp://10.0.0.4:2375"}]`,
+			want: []driver.Host{
+				{Name: "a", IP: "10.0.0.3", Docker: "tcp://10.0.0.3:2375", Validator: new(true)},
+				{Name: "b", IP: "10.0.0.4", Docker: "tcp://10.0.0.4:2375"},
+			},
+		},
+		"a host without an endpoint": {
+			content: `[{"name": "a", "ip": "10.0.0.3"}]`,
+			wantErr: "needs a name, an ip and a docker endpoint",
+		},
+		"an empty list": {
+			content: `[]`,
+			wantErr: "lists no hosts",
+		},
+		"null": {
+			content: `null`,
+			wantErr: "lists no hosts",
+		},
+		"no JSON list": {
+			content: `{"name": "a"}`,
+			wantErr: "failed to read hosts",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hosts.json")
+			require.NoError(t, os.WriteFile(path, []byte(test.content), 0o644))
+
+			hosts, err := readHosts(path)
+
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, hosts)
+		})
+	}
+}
+
+func TestReadHosts_ReturnsNoHosts_WhenNoFileIsGiven(t *testing.T) {
+	hosts, err := readHosts("")
+
+	require.NoError(t, err)
+	require.Empty(t, hosts)
 }
 
 // ctxBlockingReader mimics a docker follow log stream on a running container:

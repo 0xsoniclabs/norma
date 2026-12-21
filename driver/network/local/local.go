@@ -66,9 +66,22 @@ type LocalNetwork struct {
 	// suspended set.
 	nodesMutex sync.Mutex
 
+	// id names the network's Docker objects, so concurrent runs stay apart.
+	id string
+
+	// hosts are the machines nodes run on, one each, when the network is
+	// configured with hosts. placement records the host each node label
+	// and each "volume <name>" took, and occupant the label of the node
+	// on each host from its placement until its removal. Guarded by
+	// nodesMutex.
+	hosts     []*host
+	placement map[string]*host
+	occupant  map[*host]string
+
 	// volumes holds the Docker volumes created for the data volumes of the
-	// scenario, removed on Shutdown. Guarded by nodesMutex.
-	volumes map[string]bool
+	// scenario, and the daemon each is on, removed on Shutdown. Guarded by
+	// nodesMutex.
+	volumes map[string]*docker.Client
 
 	// bootstrapped is set once the first node has joined and never resets:
 	// the chain has history from then on, so a later (re)join must not be
@@ -138,14 +151,28 @@ func NewLocalLegacyNetwork(
 }
 
 func NewLocalNetwork(ctx context.Context, config *driver.NetworkConfig) (*LocalNetwork, error) {
+	if err := checkHosts(config.Hosts); err != nil {
+		return nil, err
+	}
 	client, err := docker.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create docker client; %v", err)
 	}
 
-	dn, err := client.CreateBridgeNetwork(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create bridge network; %v", err)
+	// Nodes on hosts use their host's network instead of a bridge.
+	var dn *docker.Network
+	var hosts []*host
+	for _, h := range config.Hosts {
+		hostClient, err := docker.NewClientAt(h.Docker)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create docker client of host %s; %v", h.Name, err)
+		}
+		hosts = append(hosts, &host{Host: h, client: hostClient})
+	}
+	if len(hosts) == 0 {
+		if dn, err = client.CreateBridgeNetwork(ctx); err != nil {
+			return nil, fmt.Errorf("failed to create bridge network; %v", err)
+		}
 	}
 
 	// Create chain account, which will be used for the initialization
@@ -159,11 +186,15 @@ func NewLocalNetwork(ctx context.Context, config *driver.NetworkConfig) (*LocalN
 		ctx:            ctx,
 		docker:         client,
 		network:        dn,
+		id:             fmt.Sprintf("norma_%d", rand.Int()),
+		hosts:          hosts,
+		placement:      map[string]*host{},
+		occupant:       map[*host]string{},
 		config:         *config,
 		primaryAccount: primaryAccount,
 		nodes:          map[driver.NodeID]*node.OperaNode{},
 		suspended:      map[driver.Node]bool{},
-		volumes:        map[string]bool{},
+		volumes:        map[string]*docker.Client{},
 		apps:           []driver.Application{},
 		listeners:      map[driver.NetworkListener]bool{},
 		rpcWorkerPool:  rpc.NewRpcWorkerPool(ctx),
@@ -362,11 +393,22 @@ func (n *LocalNetwork) createNode(ctx context.Context, nodeConfig *node.OperaNod
 	if n.config.OutputDir != "" {
 		nodeConfig.SharedFilesDir = filepath.Join(n.config.OutputDir, "shared")
 	}
+	client, err := n.place(nodeConfig)
+	if err != nil {
+		return nil, err
+	}
+	if nodeConfig.HostIP != "" {
+		if err := client.WaitReady(ctx, hostReadyTimeout); err != nil {
+			n.release(nodeConfig.Label)
+			return nil, err
+		}
+	}
 	// A node bootstrapped from a g-file is left stopped and suspended;
 	// starting its client later peers it and announces it to monitoring.
 	if nodeConfig.GenesisFile != "" {
-		prepared, err := node.CreateOperaDockerNode(ctx, n.docker, n.network, nodeConfig)
+		prepared, err := node.CreateOperaDockerNode(ctx, client, n.network, nodeConfig)
 		if err != nil {
+			n.release(nodeConfig.Label)
 			return nil, err
 		}
 		// Keyed by label until ReconnectNode re-keys it by enode ID.
@@ -377,8 +419,9 @@ func (n *LocalNetwork) createNode(ctx context.Context, nodeConfig *node.OperaNod
 		return prepared, nil
 	}
 
-	node, err := node.StartOperaDockerNode(ctx, n.docker, n.network, nodeConfig)
+	node, err := node.StartOperaDockerNode(ctx, client, n.network, nodeConfig)
 	if err != nil {
+		n.release(nodeConfig.Label)
 		return nil, fmt.Errorf("failed to start opera docker; %v", err)
 	}
 	if err := n.addNodeIntoNetwork(ctx, node); err != nil {
@@ -410,12 +453,8 @@ func (n *LocalNetwork) CreateNode(ctx context.Context, config *driver.NodeConfig
 
 	var volume *string
 	if config.DataVolume != nil {
-		// Named after the network, so concurrent runs do not share data.
 		volume = new(string)
-		*volume = n.network.Name() + "_" + *config.DataVolume
-		n.nodesMutex.Lock()
-		n.volumes[*volume] = true
-		n.nodesMutex.Unlock()
+		*volume = n.id + "_" + *config.DataVolume
 	}
 
 	return n.createNode(ctx, &node.OperaNodeConfig{
@@ -492,6 +531,9 @@ func (n *LocalNetwork) RemoveNode(ctx context.Context, node driver.Node) error {
 	removed := n.nodes[id]
 	delete(n.nodes, id)
 	delete(n.suspended, node)
+	if len(n.hosts) > 0 {
+		n.releaseLocked(node.GetLabel())
+	}
 	// A prepared node is still keyed by its label: it never had peers.
 	if id == "" || id == driver.NodeID(node.GetLabel()) {
 		n.nodesMutex.Unlock()
@@ -900,10 +942,10 @@ func (n *LocalNetwork) Shutdown() error {
 	// Third, remove the data volumes, now that no container uses them.
 	n.nodesMutex.Lock()
 	volumes := n.volumes
-	n.volumes = map[string]bool{}
+	n.volumes = map[string]*docker.Client{}
 	n.nodesMutex.Unlock()
-	for volume := range volumes {
-		if err := n.docker.RemoveVolume(ctx, volume); err != nil {
+	for volume, client := range volumes {
+		if err := client.RemoveVolume(ctx, volume); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -916,6 +958,10 @@ func (n *LocalNetwork) Shutdown() error {
 	}
 
 	errs = append(errs, n.rpcWorkerPool.Close())
+	for _, h := range n.hosts {
+		errs = append(errs, h.client.Close())
+	}
+	errs = append(errs, n.docker.Close())
 	if n.genesisTmpDir != "" {
 		errs = append(errs, os.RemoveAll(n.genesisTmpDir))
 		n.genesisTmpDir = ""
@@ -928,4 +974,135 @@ func (n *LocalNetwork) Shutdown() error {
 // GetDockerNetwork returns the underlying docker network.
 func (n *LocalNetwork) GetDockerNetwork() *docker.Network {
 	return n.network
+}
+
+// host is a machine of the network and the client of its Docker daemon.
+type host struct {
+	driver.Host
+	client *docker.Client
+}
+
+// freeHost returns the first host no node took that may run a validator, or
+// a node that is not one, or nil if there is none. A host reserved for that
+// kind of node comes before an unreserved one, which either kind may need.
+func (n *LocalNetwork) freeHost(validator bool) *host {
+	taken := map[*host]bool{}
+	for _, h := range n.placement {
+		taken[h] = true
+	}
+	for h := range n.occupant {
+		taken[h] = true
+	}
+	var unreserved *host
+	for _, h := range n.hosts {
+		switch {
+		case taken[h]:
+		case h.Validator == nil:
+			if unreserved == nil {
+				unreserved = h
+			}
+		case *h.Validator == validator:
+			return h
+		}
+	}
+	return unreserved
+}
+
+// release frees the host of the node with the given label for other nodes.
+func (n *LocalNetwork) release(label string) {
+	n.nodesMutex.Lock()
+	defer n.nodesMutex.Unlock()
+	n.releaseLocked(label)
+}
+
+// releaseLocked is release for a caller holding nodesMutex.
+func (n *LocalNetwork) releaseLocked(label string) {
+	for h, occupant := range n.occupant {
+		if occupant == label {
+			delete(n.occupant, h)
+		}
+	}
+}
+
+// checkHosts refuses a machine listed twice, by its IP or its Docker
+// endpoint: each entry counts as a host of its own, so two nodes would share
+// the machine's network and their fixed ports.
+func checkHosts(hosts []driver.Host) error {
+	ips, endpoints := map[string]string{}, map[string]string{}
+	for _, h := range hosts {
+		if other, ok := ips[h.IP]; ok {
+			return fmt.Errorf("hosts %s and %s have the same ip %s", other, h.Name, h.IP)
+		}
+		if other, ok := endpoints[h.Docker]; ok {
+			return fmt.Errorf("hosts %s and %s have the same docker endpoint %s", other, h.Name, h.Docker)
+		}
+		ips[h.IP], endpoints[h.Docker] = h.Name, h.Name
+	}
+	return nil
+}
+
+// hostReadyTimeout bounds the wait for a host's Docker daemon, which a fresh
+// cloud VM may still be installing when the run starts.
+const hostReadyTimeout = 10 * time.Minute
+
+// place chooses the daemon a node runs on and records the node's data
+// volume on it. On hosts, each node gets one to itself, and keeps it: a node
+// that restarts, or a later node continuing from the same data volume, goes
+// back to the host that has its data. A host runs one node at a time, so a
+// node whose data is on a host another node runs on is refused, and a node
+// whose earlier host another node took gets a free one. A node that already
+// runs is refused, so that its failed start does not free its host.
+func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, error) {
+	// The label the node is removed by, as CreateOperaDockerNode sets it.
+	config.Label = node.NormalizeLabel(config.Label)
+	n.nodesMutex.Lock()
+	defer n.nodesMutex.Unlock()
+	client := n.docker
+	if len(n.hosts) > 0 {
+		for h, occupant := range n.occupant {
+			if occupant == config.Label {
+				return nil, fmt.Errorf("node %s already runs on host %s", config.Label, h.Name)
+			}
+		}
+		validator := config.ValidatorId != nil && *config.ValidatorId > 0
+		busy := func(h *host) bool {
+			_, ok := n.occupant[h]
+			return ok
+		}
+		var h *host
+		if config.DataVolume != nil {
+			h = n.placement["volume "+*config.DataVolume]
+			if h != nil && busy(h) {
+				return nil, fmt.Errorf("node %s needs data volume %s on host %s, where node %s runs",
+					config.Label, *config.DataVolume, h.Name, n.occupant[h])
+			}
+		}
+		if h == nil {
+			h = n.placement[config.Label]
+			if h != nil && busy(h) {
+				h = nil
+			}
+		}
+		if h == nil {
+			if h = n.freeHost(validator); h == nil {
+				return nil, fmt.Errorf("node %s needs a host, but all %d are taken", config.Label, len(n.hosts))
+			}
+			slog.Info("placing node", "node", config.Label, "host", h.Name, "ip", h.IP)
+		}
+		if h.Validator != nil && *h.Validator != validator {
+			return nil, fmt.Errorf("node %s has its data on host %s, which is reserved for the other kind of node",
+				config.Label, h.Name)
+		}
+		n.placement[config.Label] = h
+		n.occupant[h] = config.Label
+		if config.DataVolume != nil {
+			n.placement["volume "+*config.DataVolume] = h
+		}
+		client = h.client
+		config.HostIP = h.IP
+	}
+	if config.DataVolume != nil {
+		n.volumes[*config.DataVolume] = client
+	}
+	return client, nil
 }
