@@ -120,6 +120,10 @@ func NewPlan(est parser.Estimate, nodeMachineType, rpcMachineType, driverMachine
 	if est.Hosts == 0 {
 		return Plan{}, fmt.Errorf("the scenario starts no nodes")
 	}
+	// Zero picks the default; a negative timeout `norma run` refuses.
+	if timeout < 0 {
+		return Plan{}, fmt.Errorf("the timeout must be positive, got %s", timeout)
+	}
 	if nodeMachineType == "" {
 		nodeMachineType = defaultNodeMachine
 	}

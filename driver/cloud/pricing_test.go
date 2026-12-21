@@ -103,14 +103,16 @@ func TestNewPlan_Fails_WhenItCannotBePriced(t *testing.T) {
 	tests := map[string]struct {
 		hosts       int
 		nodeMachine string
+		timeout     time.Duration
 		wantErr     string
 	}{
 		"a scenario without nodes":       {hosts: 0, wantErr: "the scenario starts no nodes"},
 		"a machine type without a price": {hosts: 1, nodeMachine: "e2-micro", wantErr: `no price known for machine type "e2-micro"`},
+		"a negative timeout":             {hosts: 1, timeout: -5 * time.Minute, wantErr: "the timeout must be positive, got -5m0s"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := NewPlan(parser.Estimate{Hosts: test.hosts}, test.nodeMachine, "", "", 0)
+			_, err := NewPlan(parser.Estimate{Hosts: test.hosts}, test.nodeMachine, "", "", test.timeout)
 			require.ErrorContains(t, err, test.wantErr)
 		})
 	}
