@@ -34,8 +34,8 @@ or changes.
 
 Norma measures how the network performs under load. Load generators send
 transactions to on-chain applications (counters, ERC-20 tokens, Uniswap,
-bundles, smart accounts and more) at a constant, rising, wave-shaped, or
-self-tuning rate. While they run, Norma records:
+bundles, smart accounts and more) at a constant or rising rate, or as fast as
+the network accepts them. While they run, Norma records:
 
 - block production: block times, transactions and gas per block, base fee;
 - transaction throughput and latency, following every transaction from
@@ -48,7 +48,8 @@ be compared with each other.
 ## Getting started
 
 Requirements:
-- Go 1.27 or later;
+- Go 1.27 or later, and a C compiler, since Norma uses cgo (on macOS, the
+  Xcode Command Line Tools);
 - Docker 23.0 or later, with [buildx](https://docs.docker.com/reference/cli/docker/buildx/);
   your user must be able to run `docker` (see [Docker setup](#docker-setup)).
 
@@ -74,7 +75,7 @@ changes.
 | `render <measurements.csv>` | renders the report of a past run |
 | `diff <measurements.csv...>` | renders a report comparing several runs |
 | `build [<file-or-dir>]` | builds the client images the scenarios need, and the report renderer |
-| `purge` | removes all containers and networks Norma created |
+| `purge` | removes the containers, networks and data volumes Norma created on the local Docker daemon |
 
 `go run ./driver/norma --sonic-path <dir> run ...` builds `sonic:local` from
 another Sonic checkout instead of the submodule.
@@ -155,9 +156,12 @@ The report shows:
   pool, disk space;
 - the transaction lifecycle per load generator: time per phase, transactions
   in the system, rejections, and the composition of blocks;
-- application and event metrics. It is rendered with R inside Docker; no local R is
-needed. `--open-report` opens it when the run ends, and
-`--skip-report-rendering` skips it.
+- application and event metrics.
+
+It is rendered with R inside Docker; no local R is needed. `--open-report`
+opens it when the run ends, and `--skip-report-rendering` skips it.
+`go run ./driver/norma render <measurements.csv>` renders it again later,
+into the current directory.
 
 To compare runs, for instance of two client versions, pass their
 `measurements.csv` files to `go run ./driver/norma diff`.
@@ -205,5 +209,7 @@ point Norma at Docker Desktop's socket:
 ```
 export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
 ```
-`go run ./driver/norma purge` removes everything Norma left behind, for
-instance after an aborted run.
+`go run ./driver/norma purge` removes everything Norma left behind on the local
+Docker daemon, for instance after an aborted run: its containers, networks
+and data volumes, so also the data of nodes kept in volumes. It does not reach
+the machines of a `--hosts` run.
