@@ -1028,7 +1028,8 @@ const hostReadyTimeout = 10 * time.Minute
 // that restarts, or a later node continuing from the same data volume, goes
 // back to the host that has its data. A host runs one node at a time, so a
 // node whose data is on a host another node runs on is refused, and a node
-// whose earlier host another node took gets a free one.
+// whose earlier host another node took gets a free one. A node that already
+// runs is refused, so that its failed start does not free its host.
 func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, error) {
 	// The label the node is removed by, as CreateOperaDockerNode sets it.
 	config.Label = node.NormalizeLabel(config.Label)
@@ -1036,10 +1037,15 @@ func (n *LocalNetwork) place(config *node.OperaNodeConfig) (*docker.Client, erro
 	defer n.nodesMutex.Unlock()
 	client := n.docker
 	if len(n.hosts) > 0 {
+		for h, occupant := range n.occupant {
+			if occupant == config.Label {
+				return nil, fmt.Errorf("node %s already runs on host %s", config.Label, h.Name)
+			}
+		}
 		validator := config.ValidatorId != nil && *config.ValidatorId > 0
 		busy := func(h *host) bool {
-			occupant, ok := n.occupant[h]
-			return ok && occupant != config.Label
+			_, ok := n.occupant[h]
+			return ok
 		}
 		var h *host
 		if config.DataVolume != nil {

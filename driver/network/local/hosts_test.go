@@ -71,6 +71,11 @@ func TestLocalNetwork_Place_GivesEachNodeAHostOfItsOwn_WhenHostsAreConfigured(t 
 			{label: "a", volume: "v", wantIP: "10.0.0.1"},
 			{label: "c", volume: "v", wantErr: "node c needs data volume v on host 10.0.0.1, where node a runs"},
 		},
+		"a node that already runs is refused and keeps its host": {
+			{label: "a", volume: "v", wantIP: "10.0.0.1"},
+			{label: "a", wantErr: "node a already runs on host 10.0.0.1"},
+			{label: "c", volume: "v", wantErr: "where node a runs"},
+		},
 		"a node frees its host by the label it is removed by": {
 			{label: "rpc_1", volume: "v", wantIP: "10.0.0.1"},
 			{label: "rpc-1", remove: true},
