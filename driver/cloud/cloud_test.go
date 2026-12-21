@@ -240,6 +240,21 @@ func TestRun_CreatesNothing_WhenNormaDoesNotBuild(t *testing.T) {
 	}
 }
 
+func TestRun_BuildsNormaInALinuxContainer_WhenTheCallerIsNotLinuxAmd64(t *testing.T) {
+	fake := useFakeCloud(t, requiredPermissions)
+	buildInContainer = true
+	cfg := testConfig(t)
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.Root, "go.mod"), []byte("module m\n\ngo 1.27.0\n"), 0o644))
+
+	_, err := Run(t.Context(), cfg)
+
+	require.NoError(t, err)
+	calls := fakeCalls(t, fake)
+	require.Equal(t, 1, countPrefix(calls, "docker run", "--platform linux/amd64"))
+	require.Equal(t, 1, countPrefix(calls, "docker run", " golang:1.27-trixie go build "))
+	require.Zero(t, countPrefix(calls, "go build", ""), "norma is built natively")
+}
+
 // testConfig is a run of one scenario from a minimal Norma tree.
 func testConfig(t *testing.T) Config {
 	t.Helper()
@@ -275,6 +290,7 @@ func useFakeCloud(t *testing.T, granted []string) string {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "terraform"), []byte(fakeTerraform), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "gcloud"), []byte(fakeGcloud), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "go"), []byte(fakeGo), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docker"), []byte(fakeDocker), 0o755))
 	t.Setenv("FAKE_DIR", dir)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TF_PLUGIN_CACHE_DIR", t.TempDir())
@@ -295,9 +311,14 @@ func useFakeCloud(t *testing.T, granted []string) string {
 	}))
 	t.Cleanup(server.Close)
 	oldIAM, oldRegion, oldTimeout, oldInterval := iamURL, regionURL, readyTimeout, pollInterval
+	oldContainer := buildInContainer
 	iamURL, regionURL = server.URL+"/iam/%s", server.URL+"/regions/%s/%s"
 	readyTimeout, pollInterval = time.Second, 10*time.Millisecond
-	t.Cleanup(func() { iamURL, regionURL, readyTimeout, pollInterval = oldIAM, oldRegion, oldTimeout, oldInterval })
+	buildInContainer = false
+	t.Cleanup(func() {
+		iamURL, regionURL, readyTimeout, pollInterval = oldIAM, oldRegion, oldTimeout, oldInterval
+		buildInContainer = oldContainer
+	})
 	return dir
 }
 
@@ -344,6 +365,17 @@ if [ -n "$FAKE_GO_FAILS" ]; then echo "does not compile"; exit 1; fi
 prev=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && echo binary > "$a"
+  prev="$a"
+done
+`
+
+// fakeDocker records its calls and writes the norma binary into the
+// directory mounted at /out.
+const fakeDocker = `#!/bin/sh
+echo "docker $*" >> "$FAKE_DIR/calls"
+prev=""
+for a in "$@"; do
+  case "$prev:$a" in -v:*:/out) echo binary > "${a%:/out}/norma" ;; esac
   prev="$a"
 done
 `
