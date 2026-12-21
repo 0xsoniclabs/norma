@@ -531,7 +531,9 @@ func (n *LocalNetwork) RemoveNode(ctx context.Context, node driver.Node) error {
 	removed := n.nodes[id]
 	delete(n.nodes, id)
 	delete(n.suspended, node)
-	n.releaseLocked(node.GetLabel())
+	if len(n.hosts) > 0 {
+		n.releaseLocked(node.GetLabel())
+	}
 	// A prepared node is still keyed by its label: it never had peers.
 	if id == "" || id == driver.NodeID(node.GetLabel()) {
 		n.nodesMutex.Unlock()
