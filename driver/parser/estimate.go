@@ -84,6 +84,7 @@ func (s *Scenario) Estimate() (Estimate, error) {
 	hosts := newHostModel()
 	for i, step := range s.Steps {
 		before := maps.Clone(model.Nodes)
+		seals := i > 0 && registersValidator(step, model)
 		if err := step.UpdateModel(model); err != nil {
 			return Estimate{}, fmt.Errorf("step %d (%s): %w", i+1, strings.TrimSpace(step.Name()+" "+steps.TargetOf(step)), err)
 		}
@@ -101,6 +102,10 @@ func (s *Scenario) Estimate() (Estimate, error) {
 						strings.TrimSpace(step.Name()+" "+steps.TargetOf(step)), err)
 				}
 			}
+		}
+
+		if seals {
+			endEpoch()
 		}
 
 		switch step := step.(type) {
@@ -147,6 +152,23 @@ func (s *Scenario) Estimate() (Estimate, error) {
 		}
 	}
 	return res, nil
+}
+
+// registersValidator tells whether a step starts a validator never started
+// before, which the network registers and then seals an epoch to activate.
+// The first step starts the genesis validators, which need no seal; nodes
+// expected to fail are activated only at the next seal the scenario makes.
+func registersValidator(step steps.Step, model *steps.Model) bool {
+	start, ok := step.(*nodelifetime.StartNode)
+	if !ok || !start.IsValidator() || start.Failing {
+		return false
+	}
+	for j := range start.InstanceCount() {
+		if !model.Started[start.InstanceName(j)] {
+			return true
+		}
+	}
+	return false
 }
 
 // dataVolumeOf returns the data volume the nodes a step starts continue

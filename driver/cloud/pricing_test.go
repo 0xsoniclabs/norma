@@ -90,7 +90,8 @@ func TestNewPlan_SizesAndPricesOneVMPerNode_WhenGivenAnEstimate(t *testing.T) {
 			validators := test.hosts - test.rpcHosts
 			require.Equal(t, plan.DriverMachine.VCPUs+validators*plan.NodeMachine.VCPUs+
 				test.rpcHosts*plan.RPCMachine.VCPUs, plan.VCPUs())
-			require.Equal(t, (test.hosts+1)*localSSDGB, plan.LocalSSDGB())
+			require.Equal(t, localSSDGB*(plan.DriverMachine.LocalSSDs()+validators*plan.NodeMachine.LocalSSDs()+
+				test.rpcHosts*plan.RPCMachine.LocalSSDs()), plan.LocalSSDGB())
 			hourly := plan.WorstCaseCost / plan.TTL.Hours()
 			require.Greater(t, hourly, plan.DriverMachine.Hourly+float64(validators)*plan.NodeMachine.Hourly+
 				float64(test.rpcHosts)*plan.RPCMachine.Hourly)
@@ -170,4 +171,35 @@ func writeScenario(t *testing.T, steps string) string {
 	content := "Name: n\nDescription: d\nDisableEndChecks: true\nScenario:\n" + steps
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	return path
+}
+
+func TestLocalSSDs_IsTheFewestGCPAllows_ForEachSizeOfMachine(t *testing.T) {
+	tests := map[string]int{
+		"n2-standard-2":   1,
+		"n2-standard-8":   1,
+		"n2-standard-16":  2,
+		"n2-standard-32":  4,
+		"n2-standard-48":  8,
+		"n2-standard-80":  8,
+		"n2-standard-128": 16,
+	}
+	for name, want := range tests {
+		t.Run(name, func(t *testing.T) {
+			machine, err := lookupMachine(name)
+			require.NoError(t, err)
+
+			require.Equal(t, want, machine.LocalSSDs())
+		})
+	}
+}
+
+func TestNewPlan_PricesTheLocalSSDsTheMachinesNeed_WhenTheDriverIsLarge(t *testing.T) {
+	plan, err := NewPlan(parser.Estimate{Hosts: 49}, "", "", "", time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, "n2-standard-16", plan.DriverMachine.Name)
+
+	require.Equal(t, (49+2)*localSSDGB, plan.LocalSSDGB())
+	disks := (50*bootDiskGB*bootDiskGBMonth + float64(plan.LocalSSDGB())*localSSDGBMonth) / hoursPerMonth
+	hourly := plan.DriverMachine.Hourly + 49*plan.NodeMachine.Hourly + disks
+	require.InDelta(t, plan.TTL.Hours()*hourly, plan.WorstCaseCost, 1e-9)
 }

@@ -49,8 +49,9 @@ var machines = []Machine{
 }
 
 const (
-	// Every VM has a boot disk (pd-balanced) holding only the OS, and one
-	// local NVMe SSD of a fixed 375 GB for Docker and the run's files.
+	// Every VM has a boot disk (pd-balanced) holding only the OS, and local
+	// NVMe SSDs of a fixed 375 GB each for Docker and the run's files, as
+	// many as its machine type requires at least.
 	bootDiskGB      = 10
 	bootDiskGBMonth = 0.10
 	localSSDGB      = 375
@@ -157,8 +158,8 @@ func NewPlan(est parser.Estimate, nodeMachineType, rpcMachineType, driverMachine
 		runtime += min(d, p.Timeout)
 	}
 	p.TTL = time.Duration(len(scenarios))*p.Timeout + ttlMargin
-	vms := float64(p.Hosts + 1)
-	disks := vms * (bootDiskGB*bootDiskGBMonth + localSSDGB*localSSDGBMonth) / hoursPerMonth
+	disks := (float64(p.Hosts+1)*bootDiskGB*bootDiskGBMonth +
+		float64(p.LocalSSDGB())*localSSDGBMonth) / hoursPerMonth
 	hourly := p.DriverMachine.Hourly + float64(p.Hosts-p.RPCHosts)*p.NodeMachine.Hourly +
 		float64(p.RPCHosts)*p.RPCMachine.Hourly + disks
 	// Each scenario stops at the timeout, and the VMs at the latest at TTL.
@@ -174,7 +175,26 @@ func (p Plan) VCPUs() int {
 
 // LocalSSDGB is the local SSD capacity of all the VMs.
 func (p Plan) LocalSSDGB() int {
-	return (p.Hosts + 1) * localSSDGB
+	return localSSDGB * (p.DriverMachine.LocalSSDs() + (p.Hosts-p.RPCHosts)*p.NodeMachine.LocalSSDs() +
+		p.RPCHosts*p.RPCMachine.LocalSSDs())
+}
+
+// LocalSSDs is the smallest number of local SSDs GCP lets a VM of the
+// machine type have; see
+// https://cloud.google.com/compute/docs/disks/local-ssd.
+func (m Machine) LocalSSDs() int {
+	switch {
+	case m.VCPUs <= 10:
+		return 1
+	case m.VCPUs <= 20:
+		return 2
+	case m.VCPUs <= 40:
+		return 4
+	case m.VCPUs <= 80:
+		return 8
+	default:
+		return 16
+	}
 }
 
 // Fprint writes the plan for people to read.

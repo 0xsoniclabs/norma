@@ -119,6 +119,19 @@ func TestEstimate_WaitsForEpochsOfTheNewDuration_WhenUpdateRulesChangesIt(t *tes
 			steps: update + "  - waitForEpoch\n  - waitForEpoch\n",
 			want:  stepTimes["startNode"] + defaultStepTime + 20*time.Second + 60*time.Second,
 		},
+		"a new validator ends the old duration with the seal activating it": {
+			steps: update + "  - startNode: new\n    type: validator\n  - waitForEpoch\n",
+			want:  stepTimes["startNode"] + defaultStepTime + stepTimes["startNode"] + 60*time.Second,
+		},
+		"a validator rejoining leaves the old duration running": {
+			steps: "  - stopNode: val\n" + update + "  - startNode: val\n    type: validator\n  - waitForEpoch\n",
+			want: stepTimes["startNode"] + stepTimes["stopNode"] + defaultStepTime + stepTimes["startNode"] +
+				20*time.Second,
+		},
+		"a node expected to fail is activated only at the next seal": {
+			steps: update + "  - startNode: new\n    type: validator\n    failing: true\n  - waitForEpoch\n",
+			want:  stepTimes["startNode"] + defaultStepTime + stepTimes["startNode"] + 20*time.Second,
+		},
 		"an advanced epoch ends the old duration": {
 			steps: update + "  - advanceEpoch\n  - waitForEpoch\n",
 			want:  stepTimes["startNode"] + defaultStepTime + stepTimes["advanceEpoch"] + 60*time.Second,
