@@ -127,6 +127,17 @@ func (w Window) Validate() error {
 	return nil
 }
 
+// Observation returns how long a check with this window watches the network.
+func (w Window) Observation() time.Duration {
+	if w.Duration != nil {
+		return time.Duration(*w.Duration)
+	}
+	if w.Tolerance != nil {
+		return time.Duration(*w.Tolerance) * checking.SampleInterval
+	}
+	return checking.DefaultObservationWindow
+}
+
 func (w Window) configure(config checking.CheckerConfig) {
 	if w.Tolerance != nil {
 		config["tolerance"] = *w.Tolerance

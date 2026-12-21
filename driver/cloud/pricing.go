@@ -19,6 +19,7 @@ package cloud
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,7 +78,8 @@ type Plan struct {
 	// not validators on RPCMachine; the others run on NodeMachine.
 	Hosts, RPCHosts                        int
 	NodeMachine, RPCMachine, DriverMachine Machine
-	// Timeout is the scenario timeout; GCP deletes the VMs after TTL.
+	// Timeout is the timeout of each scenario, as `norma run` applies it;
+	// GCP deletes the VMs after TTL, once all of them could have timed out.
 	Timeout, TTL time.Duration
 	ExpectedCost float64
 	// WorstCaseCost is a hard limit: the VMs cannot outlive TTL.
@@ -99,6 +101,7 @@ func EstimateFiles(files []string) (parser.Estimate, error) {
 			return parser.Estimate{}, fmt.Errorf("%s: %w", file, err)
 		}
 		res.Duration += est.Duration
+		res.Scenarios = append(res.Scenarios, est.Duration)
 		res.PeakNodes = max(res.PeakNodes, est.PeakNodes)
 		res.PeakApps = max(res.PeakApps, est.PeakApps)
 		validatorHosts := max(res.Hosts-res.RPCHosts, est.Hosts-est.RPCHosts)
@@ -137,16 +140,25 @@ func NewPlan(est parser.Estimate, nodeMachineType, rpcMachineType, driverMachine
 	if p.DriverMachine, err = lookupMachine(driverMachineType); err != nil {
 		return Plan{}, err
 	}
-	if p.Timeout <= 0 {
-		p.Timeout = max(minTimeout, 2*est.Duration).Round(time.Minute)
+	// `norma run` gives each scenario its own timeout.
+	scenarios := est.Scenarios
+	if len(scenarios) == 0 {
+		scenarios = []time.Duration{est.Duration}
 	}
-	p.TTL = p.Timeout + ttlMargin
+	if p.Timeout <= 0 {
+		p.Timeout = max(minTimeout, 2*slices.Max(scenarios)).Round(time.Minute)
+	}
+	var runtime time.Duration
+	for _, d := range scenarios {
+		runtime += min(d, p.Timeout)
+	}
+	p.TTL = time.Duration(len(scenarios))*p.Timeout + ttlMargin
 	vms := float64(p.Hosts + 1)
 	disks := vms * (bootDiskGB*bootDiskGBMonth + localSSDGB*localSSDGBMonth) / hoursPerMonth
 	hourly := p.DriverMachine.Hourly + float64(p.Hosts-p.RPCHosts)*p.NodeMachine.Hourly +
 		float64(p.RPCHosts)*p.RPCMachine.Hourly + disks
-	// The scenario stops at the timeout, and the VMs at the latest at TTL.
-	p.ExpectedCost = min(setupTime+min(est.Duration, p.Timeout), p.TTL).Hours() * hourly
+	// Each scenario stops at the timeout, and the VMs at the latest at TTL.
+	p.ExpectedCost = min(setupTime+runtime, p.TTL).Hours() * hourly
 	p.WorstCaseCost = p.TTL.Hours() * hourly
 	return p, nil
 }
@@ -171,7 +183,11 @@ func (p Plan) Fprint(w io.Writer) {
 		"                 %s ($%.4f/h) for the driver\n",
 		p.Hosts-p.RPCHosts, p.NodeMachine.Name, p.NodeMachine.Hourly, p.RPCHosts, p.RPCMachine.Name,
 		p.RPCMachine.Hourly, p.DriverMachine.Name, p.DriverMachine.Hourly)
-	_, _ = fmt.Fprintf(w, "timeout:         %s (VMs deleted after %s)\n", p.Timeout, p.TTL)
+	if n := len(p.Estimate.Scenarios); n > 1 {
+		_, _ = fmt.Fprintf(w, "timeout:         %s for each of %d scenarios (VMs deleted after %s)\n", p.Timeout, n, p.TTL)
+	} else {
+		_, _ = fmt.Fprintf(w, "timeout:         %s (VMs deleted after %s)\n", p.Timeout, p.TTL)
+	}
 	_, _ = fmt.Fprintf(w, "expected cost:   $%.2f\n", p.ExpectedCost)
 	_, _ = fmt.Fprintf(w, "worst-case cost: $%.2f\n", p.WorstCaseCost)
 	if u := uncalibrated(p.Estimate); len(u) > 0 {

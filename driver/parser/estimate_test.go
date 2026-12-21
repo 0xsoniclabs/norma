@@ -139,6 +139,62 @@ func TestEstimate_WaitsForEpochsOfTheNewDuration_WhenUpdateRulesChangesIt(t *tes
 	}
 }
 
+func TestEstimate_Fails_WhenTheNetworkWouldRefuseToPlaceANode(t *testing.T) {
+	tests := map[string]struct {
+		steps, wantErr string
+	}{
+		"a data volume on the machine of a running node": {
+			steps: "  - startNode: a\n    dataVolume: v\n  - stopNode: a\n  - startNode: a\n" +
+				"  - startNode: c\n    dataVolume: v\n",
+			wantErr: "on the machine node",
+		},
+		"a validator on a machine reserved for other nodes": {
+			steps: "  - startNode: obs\n    dataVolume: v\n  - stopNode: obs\n" +
+				"  - startNode: val\n    type: validator\n    dataVolume: v\n",
+			wantErr: "reserve for that kind",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			scenario, err := ParseBytes([]byte("Name: n\nDescription: d\nDisableEndChecks: true\n" +
+				"Scenario:\n  - startNode: v0\n    type: validator\n" + test.steps))
+			require.NoError(t, err)
+
+			_, err = scenario.Estimate()
+
+			require.ErrorContains(t, err, test.wantErr)
+		})
+	}
+}
+
+func TestEstimate_WaitsForEachObservationWindow_WhenAChecksStepObservesTheNetwork(t *testing.T) {
+	tests := map[string]struct {
+		checks string
+		want   time.Duration
+	}{
+		"the default window":     {checks: "      - blocksProduced\n", want: 10 * time.Second},
+		"a window in samples":    {checks: "      - blocksHalted:\n          tolerance: 30\n", want: 30 * time.Second},
+		"a window as a duration": {checks: "      - blocksProduced:\n          duration: 20m\n", want: 20 * time.Minute},
+		"windows one after another": {
+			checks: "      - blocksProduced:\n          duration: 1m\n      - blocksHalted\n",
+			want:   time.Minute + 10*time.Second,
+		},
+		"a check that observes nothing": {checks: "      - blockHashes\n"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			scenario, err := ParseBytes([]byte("Name: n\nDescription: d\nDisableEndChecks: true\n" +
+				"Scenario:\n  - startNode: val\n    type: validator\n  - checks:\n" + test.checks))
+			require.NoError(t, err)
+
+			got, err := scenario.Estimate()
+
+			require.NoError(t, err)
+			require.Equal(t, stepTimes["startNode"]+stepTimes["checks"]+test.want, got.Duration)
+		})
+	}
+}
+
 // The hosts these scenarios took when run with `norma run --hosts`.
 func TestEstimate_CountsTheHostsRealRunsTook_WhenGivenRepositoryScenarios(t *testing.T) {
 	tests := map[string]int{

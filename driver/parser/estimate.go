@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/0xsoniclabs/norma/driver/steps"
+	"github.com/0xsoniclabs/norma/driver/steps/checks"
 	"github.com/0xsoniclabs/norma/driver/steps/network"
 	"github.com/0xsoniclabs/norma/driver/steps/nodelifetime"
 	"github.com/0xsoniclabs/norma/driver/steps/wait"
@@ -62,6 +63,9 @@ type Estimate struct {
 	RPCHosts int
 	// Uncalibrated lists the steps whose time is a guess rather than measured.
 	Uncalibrated []string
+	// Scenarios holds the duration of each scenario, run one after the
+	// other, of which Duration is the sum.
+	Scenarios []time.Duration
 }
 
 // Estimate walks the steps over a model of the network, as DryRun does, and
@@ -92,7 +96,10 @@ func (s *Scenario) Estimate() (Estimate, error) {
 		}
 		for _, label := range slices.Sorted(maps.Keys(model.Nodes)) {
 			if _, existed := before[label]; !existed {
-				hosts.place(label, dataVolumeOf(step), model.Nodes[label].Validator)
+				if err := hosts.place(label, dataVolumeOf(step), model.Nodes[label].Validator); err != nil {
+					return Estimate{}, fmt.Errorf("step %d (%s): %w", i+1,
+						strings.TrimSpace(step.Name()+" "+steps.TargetOf(step)), err)
+				}
 			}
 		}
 
@@ -118,11 +125,21 @@ func (s *Scenario) Estimate() (Estimate, error) {
 				d = defaultStepTime
 				res.Uncalibrated = append(res.Uncalibrated, step.Name())
 			}
+			// The checks of a step run one after the other, and those that
+			// observe the network wait for their whole window.
+			if group, ok := step.(*checks.Checks); ok {
+				for _, check := range group.Items {
+					if observing, ok := check.(interface{ Observation() time.Duration }); ok {
+						d += observing.Observation()
+					}
+				}
+			}
 			res.Duration += d
 		}
 	}
 	slices.Sort(res.Uncalibrated)
 	res.Uncalibrated = slices.Compact(res.Uncalibrated)
+	res.Scenarios = []time.Duration{res.Duration}
 	res.Hosts = len(hosts.validator)
 	for _, validator := range hosts.validator {
 		if !validator {
@@ -144,7 +161,9 @@ func dataVolumeOf(step steps.Step) string {
 // hostModel places nodes on machines by the rules the network places them
 // with when it runs on hosts: a node goes to the machine of its data volume,
 // else back to the machine it ran on unless another node runs there now,
-// else to a new machine.
+// else to a new machine. It refuses what the network refuses: a data volume
+// on a machine another node runs on, and a machine reserved for the other
+// kind of node.
 type hostModel struct {
 	// hostOf is the machine each "label <name>" and "volume <name>" took.
 	hostOf map[string]int
@@ -159,10 +178,13 @@ func newHostModel() *hostModel {
 	return &hostModel{hostOf: map[string]int{}, occupant: map[int]string{}}
 }
 
-func (m *hostModel) place(label, volume string, validator bool) {
+func (m *hostModel) place(label, volume string, validator bool) error {
 	h, ok := -1, false
 	if volume != "" {
 		h, ok = m.hostOf["volume "+volume]
+		if occupant, busy := m.occupant[h]; ok && busy && occupant != label {
+			return fmt.Errorf("node %s needs data volume %s, on the machine node %s runs on", label, volume, occupant)
+		}
 	}
 	if !ok {
 		h, ok = m.hostOf["label "+label]
@@ -174,11 +196,16 @@ func (m *hostModel) place(label, volume string, validator bool) {
 		h = len(m.validator)
 		m.validator = append(m.validator, validator)
 	}
+	if m.validator[h] != validator {
+		return fmt.Errorf("node %s would run on the machine of a node of the other kind, "+
+			"which cloud runs reserve for that kind", label)
+	}
 	m.hostOf["label "+label] = h
 	if volume != "" {
 		m.hostOf["volume "+volume] = h
 	}
 	m.occupant[h] = label
+	return nil
 }
 
 func (m *hostModel) remove(label string) {

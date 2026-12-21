@@ -124,6 +124,17 @@ func TestNewPlan_ExpectsNoMoreThanTheWorstCase_WhenTheTimeoutCutsTheRunShort(t *
 	require.InDelta(t, plan.WorstCaseCost*(setupTime+time.Minute).Hours()/plan.TTL.Hours(), plan.ExpectedCost, 1e-9)
 }
 
+func TestNewPlan_GivesEachScenarioItsOwnTimeout_WhenPricingSeveralScenarios(t *testing.T) {
+	est := parser.Estimate{Hosts: 2, Duration: 16 * time.Minute,
+		Scenarios: []time.Duration{8 * time.Minute, 8 * time.Minute}}
+
+	plan, err := NewPlan(est, "", "", "", 10*time.Minute)
+	require.NoError(t, err)
+
+	require.Equal(t, 20*time.Minute+ttlMargin, plan.TTL)
+	require.InDelta(t, plan.WorstCaseCost*(setupTime+16*time.Minute).Hours()/plan.TTL.Hours(), plan.ExpectedCost, 1e-9)
+}
+
 func TestEstimateFiles_CountsTheHostsOfTheLargestScenario_WhateverTheirOrder(t *testing.T) {
 	fourValidators := writeScenario(t, "  - startNode: val\n    type: validator\n    instances: 4\n")
 	validatorAndRPC := writeScenario(t, "  - startNode: val\n    type: validator\n  - startNode: rpc\n    type: rpc\n")

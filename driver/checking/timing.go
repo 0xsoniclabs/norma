@@ -51,6 +51,14 @@ func sleep(ctx context.Context, d time.Duration) error {
 // nothing was observed.
 const MinObservationSamples = 2
 
+// DefaultObservationWindow is how long an observing check watches the
+// network when given neither a duration nor a tolerance.
+const DefaultObservationWindow = time.Duration(defaultToleranceSamples) * blockSampleInterval
+
+// SampleInterval is how often the monitor samples each node, which turns a
+// tolerance in samples into an observation window.
+const SampleInterval = blockSampleInterval
+
 // MinObservationDuration is the shortest observation window a check may
 // request: MinObservationSamples at the monitor's sampling rate.
 const MinObservationDuration = MinObservationSamples * blockSampleInterval
