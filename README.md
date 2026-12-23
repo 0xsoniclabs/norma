@@ -180,6 +180,89 @@ goes to that volume's machine. A host with `"validator": true` or `false` is
 reserved for validators or for the other nodes. The daemons have no TLS, so
 they must be reachable only by the machine running Norma.
 
+## Running in the cloud
+
+Small scenarios run on your machine. Larger ones, and performance
+measurements that need nodes not to compete for one machine, run on
+short-lived GCP VMs, one per node:
+```
+go run ./driver/norma run-cloud --project <project> [--tui] <file-or-dir>
+```
+Norma builds itself on your machine (Linux on amd64), creates a VM for every
+node and one for the driver, copies the binary and your working tree to the
+driver VM (including uncommitted changes, which the Sonic images are built
+from), and runs `norma run --hosts` on it, with the node VMs as its hosts.
+The driver starts each node on a VM of its own, which the node keeps when it
+restarts, and generates the load and monitors the nodes from inside the run's
+network, as it would locally. Your terminal is connected to the remote run:
+`--tui` shows the remote TUI, and Ctrl-C or `q` stops the run as it would
+locally.
+
+Afterwards, the run's data is copied to your machine and handled as `norma run`
+handles its own: `norma_data_<label>_<n>` lands in `/tmp` or in `-o <dir>`, and
+the report is rendered locally unless `--skip-report-rendering` is given, and
+opened with `--open-report`. `--label` and `--skip-checks` work as in `run`.
+
+Before creating anything, `run-cloud` prints its estimate and checks that
+your account has the permissions the run needs, that the region has the quota
+for its VMs, and that the worst-case cost is below `--max-cost` (USD, default
+5). The estimate is also available on its own, offline:
+```
+go run ./driver/norma estimate scenarios/examples/rejoin_upgraded_with_data_volume.yml
+```
+```
+expected run:    5m20s (+10m0s setup)
+nodes:           4, at most 4 at once; 0 apps
+VMs:             4 × n2-standard-2 ($0.0971/h) for the validators, 0 × n2-standard-2 ($0.0971/h) for the other nodes,
+                 n2-standard-4 ($0.1942/h) for the driver
+timeout:         11m0s (VMs deleted after 41m0s)
+expected cost:   $0.20
+worst-case cost: $0.54
+uncalibrated:    checkDb, stopSonic (their times are guesses)
+```
+The number of VMs comes from the scenario's dry run: one per node, but a node
+continuing from another's data volume goes to that volume's VM. The step times
+are calibrated from past runs; steps listed as `uncalibrated` are guesses.
+Prices are static us-central1 on-demand prices. The worst case is a hard
+limit, because GCP deletes the VMs when their time runs out. Other flags:
+- `--zone`: default `us-central1-a`.
+- `--machine-type`: the validators' VMs, default `n2-standard-2`.
+- `--rpc-machine-type`: the VMs of the other nodes (`rpc` and `observer`),
+  default `--machine-type`.
+- `--driver-machine-type`: default sized by the number of nodes.
+- `--timeout`: default twice the estimated duration.
+
+Each run gets a network of its own: a VPC, subnet, firewall rules and Cloud
+NAT, all named `norma-run-<run-id>`. Only the driver VM accepts SSH, through
+IAP; the nodes' Docker daemons, which have no TLS, accept only the driver VM.
+No VM has a public IP, and nothing else in the project shares their network,
+so runs neither touch other VMs nor each other. Every VM keeps Docker and its
+data on local NVMe SSDs, which disappear with the VM: one, or the few more
+that larger machine types require, striped into one volume. The resources are
+declared in [driver/cloud/main.tf](driver/cloud/main.tf); each run keeps its
+Terraform state and logs in `cloud-runs/<run-id>/`.
+
+Everything a run creates is deleted, however it ends:
+- On success, failure, Ctrl-C or SIGTERM, Norma collects the results, destroys
+  the VMs and their network, and checks that none of them is left. It fails
+  loudly if something is. Further interrupts cannot stop the teardown.
+- If Norma itself is killed, GCP deletes the VMs and their disks once the
+  timeout plus 30 minutes have passed. The network is left; it costs next to
+  nothing but counts against the project's quota of VPC networks (15 by
+  default).
+  Remove it with `terraform -chdir=cloud-runs/<run-id>/tf destroy`.
+
+Requirements:
+- `terraform` and `gcloud`;
+- two logins: `gcloud auth login` for SSH, and
+  `gcloud auth application-default login` for Terraform;
+- the Compute Engine and IAP APIs enabled in the project
+  (`gcloud services enable compute.googleapis.com iap.googleapis.com`);
+- the roles Compute Admin (or Editor) and IAP-secured Tunnel User in the
+  project.
+
+Use a project with a billing budget alert.
+
 ## Development
 
 ```
