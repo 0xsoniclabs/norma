@@ -25,6 +25,7 @@ import (
 
 	"github.com/0xsoniclabs/norma/driver/cloud"
 	"github.com/0xsoniclabs/norma/driver/docker"
+	"github.com/0xsoniclabs/norma/driver/globalflags"
 	"github.com/0xsoniclabs/norma/driver/parser"
 	"github.com/urfave/cli/v2"
 	"golang.org/x/term"
@@ -79,6 +80,11 @@ func runCloud(ctx *cli.Context) error {
 	tty := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 	if ctx.Bool(tuiFlag.Name) && !tty {
 		return fmt.Errorf("--%s needs a terminal", tuiFlag.Name)
+	}
+	// The VM builds Sonic from the sonic directory of the tree it gets.
+	if path := ctx.String(globalflags.SonicPathFlag.Name); path != docker.DefaultSonicLocalPath {
+		return fmt.Errorf("cloud runs build the sonic submodule; --%s %s is not supported",
+			globalflags.SonicPathFlag.Name, path)
 	}
 	root, err := docker.ResolveBuildRoot(".")
 	if err != nil {

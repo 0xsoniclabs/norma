@@ -23,7 +23,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,7 +74,7 @@ func TestRun_DeletesEverything_WhenTheRunEnds(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			fake := useFakeCloud(t, requiredPermissions)
+			fake := useFakeCloud(t, allPermissions())
 			for k, v := range test.env {
 				t.Setenv(k, v)
 			}
@@ -133,7 +135,7 @@ func TestTfvars_AttachesTheLocalSSDsEachMachineRequires_WhenMachinesAreLarge(t *
 }
 
 func TestRun_ReportsLeftovers_WhenDestroyKeepsFailing(t *testing.T) {
-	fake := useFakeCloud(t, requiredPermissions)
+	fake := useFakeCloud(t, allPermissions())
 	require.NoError(t, os.WriteFile(filepath.Join(fake, "destroy-fails"), []byte("9"), 0o644))
 
 	_, err := Run(t.Context(), testConfig(t))
@@ -145,24 +147,38 @@ func TestRun_ReportsLeftovers_WhenDestroyKeepsFailing(t *testing.T) {
 
 func TestRun_CreatesNothing_WhenTheRunIsRefused(t *testing.T) {
 	tests := map[string]struct {
-		granted  []string
-		cost     float64
-		cpuLimit string
-		wantErr  string
+		granted   []string
+		adcDenied string
+		outputDir string
+		cost      float64
+		cpuLimit  string
+		wantErr   string
 	}{
 		"a permission is missing": {
-			granted: requiredPermissions[1:],
-			wantErr: "missing permissions in project test-project: iap.tunnelInstances.accessViaIAP",
+			granted: allPermissions()[1:],
+			wantErr: "missing permissions in project test-project for the account of `gcloud auth login`: " +
+				"iap.tunnelInstances.accessViaIAP",
+		},
+		"Terraform's account lacks a permission the gcloud account has": {
+			granted:   allPermissions(),
+			adcDenied: "compute.networks.delete",
+			wantErr: "missing permissions in project test-project for the account of " +
+				"`gcloud auth application-default login`: compute.networks.delete",
+		},
+		"the results could not be written": {
+			granted:   allPermissions(),
+			outputDir: "/nonexistent/results",
+			wantErr:   "cannot write the results to /nonexistent/results",
 		},
 		"the worst-case cost is too high": {
-			granted: requiredPermissions,
+			granted: allPermissions(),
 			cost:    6,
 			wantErr: "the worst-case cost of $6.00 exceeds the maximum of $5.00",
 		},
 		"the region lacks CPUs for the VMs": {
-			granted:  requiredPermissions,
+			granted:  allPermissions(),
 			cpuLimit: "6",
-			wantErr:  "region us-central1 lacks quota for 2 node VMs: CPUS needs 10, 6 of 6 are free",
+			wantErr:  "region us-central1 lacks quota for 2 node VMs: N2_CPUS needs 10, 6 of 6 are free",
 		},
 	}
 	for name, test := range tests {
@@ -171,8 +187,12 @@ func TestRun_CreatesNothing_WhenTheRunIsRefused(t *testing.T) {
 			if test.cpuLimit != "" {
 				t.Setenv("FAKE_CPU_LIMIT", test.cpuLimit)
 			}
+			t.Setenv("FAKE_ADC_DENIED", test.adcDenied)
 			cfg := testConfig(t)
 			cfg.Plan.WorstCaseCost = test.cost
+			if test.outputDir != "" {
+				cfg.OutputDir = test.outputDir
+			}
 
 			_, err := Run(t.Context(), cfg)
 
@@ -209,7 +229,7 @@ func TestRun_PassesTheRunFlagsOn_WhenTheyNeedQuoting(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			fake := useFakeCloud(t, requiredPermissions)
+			fake := useFakeCloud(t, allPermissions())
 			cfg := testConfig(t)
 			cfg.RunFlags, cfg.TTY = test.flags, test.tty
 
@@ -228,7 +248,7 @@ func TestRun_PassesTheRunFlagsOn_WhenTheyNeedQuoting(t *testing.T) {
 }
 
 func TestRun_CreatesNothing_WhenNormaDoesNotBuild(t *testing.T) {
-	fake := useFakeCloud(t, requiredPermissions)
+	fake := useFakeCloud(t, allPermissions())
 	t.Setenv("FAKE_GO_FAILS", "1")
 
 	_, err := Run(t.Context(), testConfig(t))
@@ -237,6 +257,56 @@ func TestRun_CreatesNothing_WhenNormaDoesNotBuild(t *testing.T) {
 	require.ErrorContains(t, err, "does not compile")
 	for _, call := range fakeCalls(t, fake) {
 		require.True(t, strings.HasPrefix(call, "go build"), "unexpected call: %s", call)
+	}
+}
+
+func TestRun_CollectsAbsolutePathsWithTheLatestRunLast_WhenALabelRanTwice(t *testing.T) {
+	useFakeCloud(t, allPermissions())
+	t.Setenv("FAKE_TWO_RUNS", "1")
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("results", 0o755))
+	cfg := testConfig(t)
+	cfg.OutputDir = "results"
+
+	collected, err := Run(t.Context(), cfg)
+
+	require.NoError(t, err)
+	abs, err := filepath.Abs("results")
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		filepath.Join(abs, "norma_data_eval_2_07"),
+		filepath.Join(abs, "norma_data_eval_1_42"),
+	}, collected)
+}
+
+func TestRun_DeletesTheVMs_WhenCollectingTheResultsHangs(t *testing.T) {
+	fake := useFakeCloud(t, allPermissions())
+	t.Setenv("FAKE_COLLECT_SLEEP", "30")
+	old := collectTimeout
+	collectTimeout = time.Second
+	t.Cleanup(func() { collectTimeout = old })
+
+	start := time.Now()
+	_, err := Run(t.Context(), testConfig(t))
+
+	require.ErrorContains(t, err, "failed to collect the results")
+	require.Less(t, time.Since(start), 20*time.Second)
+	require.Equal(t, 1, countPrefix(fakeCalls(t, fake), "terraform", " destroy "))
+	require.NoFileExists(t, filepath.Join(fake, "exists"))
+}
+
+func TestPipe_Returns_WhenTheReceiverExitsEarly(t *testing.T) {
+	from := exec.Command("yes")
+	to := exec.Command("sh", "-c", "exit 3")
+	done := make(chan error, 1)
+
+	go func() { done <- pipe(from, to) }()
+
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "exit status 3")
+	case <-time.After(10 * time.Second):
+		t.Fatal("pipe blocked on a sender nobody reads")
 	}
 }
 
@@ -279,17 +349,25 @@ func useFakeCloud(t *testing.T, granted []string) string {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TF_PLUGIN_CACHE_DIR", t.TempDir())
 
-	// Grants the permissions, and quotas with room for everything unless
-	// FAKE_CPU_LIMIT lowers the CPUs of the region.
+	// Grants the permissions, except FAKE_ADC_DENIED to the Application
+	// Default Credentials, and quotas with room for everything unless
+	// FAKE_CPU_LIMIT lowers the N2 CPUs of the region.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/iam/") {
-			_ = json.NewEncoder(w).Encode(map[string][]string{"permissions": granted})
+			permissions := granted
+			if r.Header.Get("Authorization") == "Bearer adc-token" {
+				permissions = slices.DeleteFunc(slices.Clone(granted), func(p string) bool {
+					return p == os.Getenv("FAKE_ADC_DENIED")
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string][]string{"permissions": permissions})
 			return
 		}
 		cpus, err := strconv.ParseFloat(cmp.Or(os.Getenv("FAKE_CPU_LIMIT"), "1000"), 64)
 		require.NoError(t, err)
 		_ = json.NewEncoder(w).Encode(map[string]any{"quotas": []map[string]any{
-			{"metric": "CPUS", "limit": cpus, "usage": 0},
+			{"metric": "CPUS", "limit": 0, "usage": 0},
+			{"metric": "N2_CPUS", "limit": cpus, "usage": 0},
 			{"metric": "LOCAL_SSD_TOTAL_GB", "limit": 100000, "usage": 0},
 		}})
 	}))
@@ -353,7 +431,10 @@ done
 // (exiting with FAKE_RUN_RC, or sleeping FAKE_RUN_SLEEP seconds) and produces
 // one norma_data directory, and lists the VM while it exists.
 const fakeGcloud = `#!/bin/sh
-if [ "$1" = auth ]; then echo token; exit 0; fi
+if [ "$1" = auth ]; then
+  if [ "$2" = application-default ]; then echo adc-token; else echo gcloud-token; fi
+  exit 0
+fi
 if [ "$2" = ssh ]; then
   cmd=""; tty=""; prev=""
   for a in "$@"; do
@@ -368,9 +449,14 @@ if [ "$2" = ssh ]; then
     *"norma run"*)
       if [ -n "$FAKE_RUN_SLEEP" ]; then exec sleep "$FAKE_RUN_SLEEP"; fi
       exit "${FAKE_RUN_RC:-0}" ;;
-    *"tar --exclude"*)
+    *"sudo tar -czf"*)
+      if [ -n "$FAKE_COLLECT_SLEEP" ]; then exec sleep "$FAKE_COLLECT_SLEEP"; fi
       mkdir -p "$FAKE_DIR/remote/norma_data_eval_1_42"
       echo csv > "$FAKE_DIR/remote/norma_data_eval_1_42/measurements.csv"
+      if [ -n "$FAKE_TWO_RUNS" ]; then
+        mkdir -p "$FAKE_DIR/remote/norma_data_eval_2_07"
+        ln -s /opt/norma/out/norma_data_eval_1_42 "$FAKE_DIR/remote/norma_data_eval_latest"
+      fi
       exec tar -C "$FAKE_DIR/remote" -czf - . ;;
     *"sudo tar -C"*) cat > /dev/null ;;
     *"df -h"*) echo usage ;;
@@ -380,3 +466,8 @@ fi
 echo "gcloud $*" >> "$FAKE_DIR/calls"
 if [ "$2" = instances ] && [ "$3" = list ] && [ -f "$FAKE_DIR/exists" ]; then echo norma-run-x; fi
 `
+
+// allPermissions are the permissions of both identities a run acts as.
+func allPermissions() []string {
+	return append(slices.Clone(gcloudPermissions), terraformPermissions...)
+}

@@ -21,6 +21,7 @@ package cloud
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -50,21 +52,59 @@ var terraformConfig []byte
 
 // Variables rather than constants so that tests can shorten or redirect them.
 var (
-	iamURL          = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:testIamPermissions"
-	regionURL       = "https://compute.googleapis.com/compute/v1/projects/%s/regions/%s"
-	readyTimeout    = 10 * time.Minute
-	pollInterval    = 10 * time.Second
-	teardownTimeout = 20 * time.Minute
+	iamURL           = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:testIamPermissions"
+	regionURL        = "https://compute.googleapis.com/compute/v1/projects/%s/regions/%s"
+	readyTimeout     = 10 * time.Minute
+	pollInterval     = 10 * time.Second
+	diskUsageTimeout = time.Minute
+	teardownTimeout  = 20 * time.Minute
 	// gcloudCallTimeout bounds each call of the leftover check.
 	gcloudCallTimeout = 2 * time.Minute
 )
 
-var requiredPermissions = []string{
-	"iap.tunnelInstances.accessViaIAP",
-	"compute.instances.create",
-	"compute.networks.create",
-	"compute.firewalls.create",
-	"compute.routers.create",
+// collectTimeout and diskUsageTimeout bound collecting the results, so
+// that deleting the VMs always gets a teardownTimeout of its own.
+var collectTimeout = 10 * time.Minute
+
+// terraformPermissions are what Terraform, as the Application Default
+// Credentials, needs to create, inspect and delete everything a run creates.
+var terraformPermissions = []string{
+	"compute.instances.create", "compute.instances.delete", "compute.instances.get",
+	"compute.instances.setLabels", "compute.instances.setMetadata", "compute.instances.setTags",
+	"compute.disks.create", "compute.disks.delete", "compute.disks.setLabels",
+	"compute.networks.create", "compute.networks.delete", "compute.networks.get",
+	"compute.networks.updatePolicy",
+	"compute.subnetworks.create", "compute.subnetworks.delete", "compute.subnetworks.get",
+	"compute.subnetworks.use",
+	"compute.firewalls.create", "compute.firewalls.delete", "compute.firewalls.get",
+	"compute.routers.create", "compute.routers.delete", "compute.routers.get", "compute.routers.update",
+	"compute.zoneOperations.get", "compute.regionOperations.get", "compute.globalOperations.get",
+}
+
+// gcloudPermissions are what the gcloud account needs to reach the VMs
+// over IAP, check the quotas and list what a run leaves behind.
+var gcloudPermissions = []string{
+	"iap.tunnelInstances.accessViaIAP", "compute.regions.get",
+	"compute.instances.list", "compute.disks.list", "compute.firewalls.list",
+	"compute.routers.list", "compute.networks.list", "compute.subnetworks.list",
+}
+
+// The identities a run acts as: Terraform uses the Application Default
+// Credentials, everything else the gcloud account, which may differ.
+var (
+	gcloudIdentity = identity{
+		token: []string{"auth", "print-access-token"},
+		login: "gcloud auth login",
+	}
+	terraformIdentity = identity{
+		token: []string{"auth", "application-default", "print-access-token"},
+		login: "gcloud auth application-default login",
+	}
+)
+
+type identity struct {
+	token []string
+	login string
 }
 
 const (
@@ -107,7 +147,13 @@ func Run(ctx context.Context, cfg Config) (collected []string, err error) {
 		return nil, fmt.Errorf("the worst-case cost of $%.2f exceeds the maximum of $%.2f",
 			cfg.Plan.WorstCaseCost, cfg.MaxCost)
 	}
-	if err := checkPermissions(ctx, cfg.Project); err != nil {
+	if err := checkOutputDir(cfg.OutputDir); err != nil {
+		return nil, err
+	}
+	if err := checkPermissions(ctx, cfg.Project, terraformIdentity, terraformPermissions); err != nil {
+		return nil, err
+	}
+	if err := checkPermissions(ctx, cfg.Project, gcloudIdentity, gcloudPermissions); err != nil {
 		return nil, err
 	}
 	if err := checkQuotas(ctx, cfg.Project, region(cfg.Zone), cfg.Plan); err != nil {
@@ -123,9 +169,7 @@ func Run(ctx context.Context, cfg Config) (collected []string, err error) {
 	defer catchSignals(cancel)()
 
 	defer func() {
-		teardownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownTimeout)
-		defer cancel()
-		dirs, teardownErr := r.teardown(teardownCtx)
+		dirs, teardownErr := r.teardown(context.WithoutCancel(ctx))
 		collected = dirs
 		err = errors.Join(err, teardownErr)
 	}()
@@ -138,6 +182,9 @@ type run struct {
 	dir       string
 	created   bool // the VM and its network may exist
 	scenarios bool // the scenario started on the VM
+	// tearingDown runs commands out of the terminal's process group, so
+	// that a Ctrl-C reaches only norma, which does not let it stop teardown.
+	tearingDown bool
 }
 
 func (r *run) execute(ctx context.Context) error {
@@ -223,18 +270,25 @@ func (r *run) execute(ctx context.Context) error {
 }
 
 // teardown collects the results and deletes everything the run created.
+// Each part gets a deadline of its own, so a slow collection cannot use up
+// the time to delete the VMs.
 func (r *run) teardown(ctx context.Context) ([]string, error) {
+	r.tearingDown = true
 	var errs []error
 	var collected []string
 	if r.scenarios {
 		slog.Info("collecting the results")
-		dirs, err := r.collect(ctx)
+		collectCtx, cancel := context.WithTimeout(ctx, collectTimeout)
+		dirs, err := r.collect(collectCtx)
+		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to collect the results: %w", err))
 		}
 		collected = dirs
-		usage, err := r.ssh(ctx, "df -h / /mnt/ssd; sudo du -sh /var/lib/docker /var/lib/containerd "+
+		usageCtx, cancel := context.WithTimeout(ctx, diskUsageTimeout)
+		usage, err := r.ssh(usageCtx, "df -h / /mnt/ssd; sudo du -sh /var/lib/docker /var/lib/containerd "+
 			remoteRoot+"; sudo docker system df").Output()
+		cancel()
 		if err == nil {
 			err = os.WriteFile(r.path("disk.txt"), usage, 0o644)
 		}
@@ -247,6 +301,8 @@ func (r *run) teardown(ctx context.Context) ([]string, error) {
 	}
 
 	slog.Info("deleting the VM and its network", "log", r.path("destroy.log"))
+	ctx, cancel := context.WithTimeout(ctx, teardownTimeout)
+	defer cancel()
 	for attempt := range 3 {
 		err := r.terraform(ctx, "destroy.log", "destroy", "-auto-approve", "-input=false", "-no-color")
 		if err == nil {
@@ -269,11 +325,13 @@ func (r *run) teardown(ctx context.Context) ([]string, error) {
 }
 
 // collect moves the norma_data_* directories of the VM into the output
-// directory. The _latest links are left out; they point into the VM.
+// directory and returns their absolute paths, the latest run of each label
+// last, as the VM's _latest links tell. The links stay behind: they point
+// into the VM.
 func (r *run) collect(ctx context.Context) ([]string, error) {
-	dest := r.cfg.OutputDir
-	if dest == "" {
-		dest = os.TempDir()
+	dest, err := filepath.Abs(cmp.Or(r.cfg.OutputDir, os.TempDir()))
+	if err != nil {
+		return nil, err
 	}
 	staging, err := os.MkdirTemp(dest, ".norma-cloud-")
 	if err != nil {
@@ -281,8 +339,8 @@ func (r *run) collect(ctx context.Context) ([]string, error) {
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
 
-	remote := r.ssh(ctx, fmt.Sprintf("cd %s && sudo tar --exclude='norma_data_*_latest' -czf - .", remoteOut))
-	local := exec.CommandContext(ctx, "tar", "-C", staging, "-xzf", "-")
+	remote := r.ssh(ctx, fmt.Sprintf("cd %s && sudo tar -czf - .", remoteOut))
+	local := r.shield(exec.CommandContext(ctx, "tar", "-C", staging, "-xzf", "-"))
 	if err := pipe(remote, local); err != nil {
 		return nil, err
 	}
@@ -290,6 +348,17 @@ func (r *run) collect(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	latest := map[string]bool{}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 && strings.HasSuffix(entry.Name(), "_latest") {
+			if target, err := os.Readlink(filepath.Join(staging, entry.Name())); err == nil {
+				latest[filepath.Base(target)] = true
+			}
+		}
+	}
+	slices.SortStableFunc(entries, func(a, b os.DirEntry) int {
+		return cmp.Compare(b2i(latest[a.Name()]), b2i(latest[b.Name()]))
+	})
 	var dirs []string
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "norma_data_") {
@@ -302,6 +371,13 @@ func (r *run) collect(ctx context.Context) ([]string, error) {
 		dirs = append(dirs, dir)
 	}
 	return dirs, nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // leftovers lists what the run created that still exists.
@@ -323,7 +399,7 @@ func (r *run) leftovers(ctx context.Context) ([]string, error) {
 		args = append(args, "list", "--project", r.cfg.Project, "--filter", kind.filter,
 			"--format", "value(name)", "--verbosity=error")
 		callCtx, cancel := context.WithTimeout(ctx, gcloudCallTimeout)
-		out, err := exec.CommandContext(callCtx, "gcloud", args...).Output()
+		out, err := r.shield(exec.CommandContext(callCtx, "gcloud", args...)).Output()
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("gcloud %s: %w", strings.Join(args, " "), err)
@@ -370,7 +446,15 @@ func (r *run) ssh(ctx context.Context, command string, sshFlags ...string) *exec
 	if len(sshFlags) > 0 {
 		args = append(append(args, "--"), sshFlags...)
 	}
-	return exec.CommandContext(ctx, "gcloud", args...)
+	return r.shield(exec.CommandContext(ctx, "gcloud", args...))
+}
+
+// shield keeps a Ctrl-C at the terminal from reaching cmd during teardown.
+func (r *run) shield(cmd *exec.Cmd) *exec.Cmd {
+	if r.tearingDown {
+		ownProcessGroup(cmd)
+	}
+	return cmd
 }
 
 func (r *run) terraform(ctx context.Context, logName string, args ...string) error {
@@ -387,6 +471,7 @@ func (r *run) terraform(ctx context.Context, logName string, args ...string) err
 	}
 	cmd := exec.CommandContext(ctx, "terraform", append([]string{"-chdir=" + filepath.Join(r.dir, "tf")}, args...)...)
 	cmd.Env = append(os.Environ(), "TF_PLUGIN_CACHE_DIR="+cache)
+	r.shield(cmd)
 	if err := logged(cmd, r.path(logName)); err != nil {
 		return fmt.Errorf("terraform %s: %w", args[0], err)
 	}
@@ -450,24 +535,37 @@ func (r *run) path(name string) string {
 	return filepath.Join(r.dir, name)
 }
 
-// checkPermissions fails unless the gcloud account may do everything a run
-// needs, before anything is created.
-func checkPermissions(ctx context.Context, project string) error {
+// checkOutputDir fails unless the results can be written to dir, before a
+// run is paid for whose results would be lost with the VM.
+func checkOutputDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	f, err := os.CreateTemp(dir, ".norma-cloud-check-")
+	if err != nil {
+		return fmt.Errorf("cannot write the results to %s: %w", dir, err)
+	}
+	return errors.Join(f.Close(), os.Remove(f.Name()))
+}
+
+// checkPermissions fails unless who may do everything in required, before
+// anything is created.
+func checkPermissions(ctx context.Context, project string, who identity, required []string) error {
 	var granted struct{ Permissions []string }
-	if err := callGoogle(ctx, http.MethodPost, fmt.Sprintf(iamURL, project),
-		map[string][]string{"permissions": requiredPermissions}, &granted); err != nil {
+	if err := callGoogle(ctx, who, http.MethodPost, fmt.Sprintf(iamURL, project),
+		map[string][]string{"permissions": required}, &granted); err != nil {
 		return fmt.Errorf("failed to check the permissions in project %s: %w", project, err)
 	}
 	var missing []string
-	for _, permission := range requiredPermissions {
+	for _, permission := range required {
 		if !slices.Contains(granted.Permissions, permission) {
 			missing = append(missing, permission)
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("missing permissions in project %s: %s "+
+		return fmt.Errorf("missing permissions in project %s for the account of `%s`: %s "+
 			"(iap.tunnelInstances.accessViaIAP comes with roles/iap.tunnelResourceAccessor)",
-			project, strings.Join(missing, ", "))
+			project, who.login, strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -481,19 +579,31 @@ func checkQuotas(ctx context.Context, project, region string, plan Plan) error {
 			Limit, Usage float64
 		}
 	}
-	if err := callGoogle(ctx, http.MethodGet, fmt.Sprintf(regionURL, project, region), nil, &info); err != nil {
+	if err := callGoogle(ctx, gcloudIdentity, http.MethodGet, fmt.Sprintf(regionURL, project, region), nil,
+		&info); err != nil {
 		return fmt.Errorf("failed to check the quotas of region %s: %w", region, err)
 	}
+	// Every machine is an N2, whose vCPUs count against N2_CPUS alone.
+	// Projects migrated to quotas per machine family no longer report
+	// LOCAL_SSD_TOTAL_GB here; their SSD quota is only checked by GCP.
 	needs := map[string]int{
-		"CPUS":               plan.VCPUs(),
 		"N2_CPUS":            plan.VCPUs(),
 		"LOCAL_SSD_TOTAL_GB": plan.LocalSSDGB(),
 	}
 	var short []string
 	for _, q := range info.Quotas {
-		if need, ok := needs[q.Metric]; ok && q.Usage+float64(need) > q.Limit {
+		need, ok := needs[q.Metric]
+		if !ok {
+			continue
+		}
+		delete(needs, q.Metric)
+		if q.Usage+float64(need) > q.Limit {
 			short = append(short, fmt.Sprintf("%s needs %d, %.0f of %.0f are free", q.Metric, need, q.Limit-q.Usage, q.Limit))
 		}
+	}
+	for _, metric := range slices.Sorted(maps.Keys(needs)) {
+		slog.Warn("region does not report the quota; GCP checks it only when the VMs are created",
+			"region", region, "quota", metric)
 	}
 	if len(short) > 0 {
 		return fmt.Errorf("region %s lacks quota for %d node VMs: %s", region, plan.Hosts, strings.Join(short, "; "))
@@ -501,12 +611,12 @@ func checkQuotas(ctx context.Context, project, region string, plan Plan) error {
 	return nil
 }
 
-// callGoogle calls a Google Cloud API as the gcloud account, sending body
-// and decoding the response into out.
-func callGoogle(ctx context.Context, method, url string, body, out any) error {
-	token, err := exec.CommandContext(ctx, "gcloud", "auth", "print-access-token").Output()
+// callGoogle calls a Google Cloud API as who, sending body and decoding the
+// response into out.
+func callGoogle(ctx context.Context, who identity, method, url string, body, out any) error {
+	token, err := exec.CommandContext(ctx, "gcloud", who.token...).Output()
 	if err != nil {
-		return fmt.Errorf("failed to get a gcloud access token; run `gcloud auth login`: %w", err)
+		return fmt.Errorf("failed to get an access token; run `%s`: %w", who.login, err)
 	}
 	var reader io.Reader
 	if body != nil {
@@ -597,6 +707,10 @@ func pipe(from, to *exec.Cmd) error {
 		return err
 	}
 	if err := to.Run(); err != nil {
+		// Nothing reads from's output any more, so it could block on a full
+		// pipe for good: close the pipe and stop it.
+		_ = out.Close()
+		_ = from.Process.Kill()
 		_ = from.Wait()
 		return fmt.Errorf("%w: %s", err, bytes.TrimSpace(toErr.Bytes()))
 	}
