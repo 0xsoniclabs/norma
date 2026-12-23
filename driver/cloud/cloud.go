@@ -400,13 +400,30 @@ func (r *run) buildCommand(ctx context.Context) (*exec.Cmd, error) {
 	}
 	// The repository is mounted from another user's files, which git
 	// refuses to stamp the binary from; norma does not read the stamp.
-	return exec.CommandContext(ctx, "docker", "run", "--rm", "--platform", "linux/amd64",
+	name := r.name + "-build"
+	build := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", name, "--platform", "linux/amd64",
 		"-v", r.cfg.Root+":/src", "-v", r.dir+":/out",
 		"-v", goBuildCacheVolume+":/root/.cache/go-build",
 		"-v", goModCacheVolume+":/go/pkg/mod",
 		"-w", "/src", image,
-		"go", "build", "-buildvcs=false", "-o", "/out/norma", "./driver/norma"), nil
+		"go", "build", "-buildvcs=false", "-o", "/out/norma", "./driver/norma")
+	// Killing the client leaves the container building on the daemon, and
+	// --rm removes it only once it exits, so remove it first.
+	build.Cancel = func() error {
+		cleanup, cancel := context.WithTimeout(context.Background(), buildCleanupTimeout)
+		defer cancel()
+		if out, err := exec.CommandContext(cleanup, "docker", "rm", "-f", name).CombinedOutput(); err != nil {
+			slog.Warn("failed to remove the build container", "name", name, "err", err, "output", string(out))
+		}
+		return build.Process.Kill()
+	}
+	// Nor does a killed client's output stream hold up the run.
+	build.WaitDelay = 5 * time.Second
+	return build, nil
 }
+
+// buildCleanupTimeout bounds the removal of an interrupted build container.
+const buildCleanupTimeout = 30 * time.Second
 
 // goImage names the Debian 13 Go image for the Go version of the go.mod in
 // root.

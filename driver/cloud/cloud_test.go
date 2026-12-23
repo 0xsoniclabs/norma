@@ -255,6 +255,26 @@ func TestRun_BuildsNormaInALinuxContainer_WhenTheCallerIsNotLinuxAmd64(t *testin
 	require.Zero(t, countPrefix(calls, "go build", ""), "norma is built natively")
 }
 
+func TestRun_RemovesTheBuildContainer_WhenTheRunIsCancelledDuringTheBuild(t *testing.T) {
+	fake := useFakeCloud(t, requiredPermissions)
+	buildInContainer = true
+	t.Setenv("FAKE_BUILD_SLEEP", "30")
+	cfg := testConfig(t)
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.Root, "go.mod"), []byte("module m\n\ngo 1.27.0\n"), 0o644))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := Run(ctx, cfg)
+
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 20*time.Second, "Run waited for the build")
+	calls := fakeCalls(t, fake)
+	require.Equal(t, 1, countPrefix(calls, "docker run", "--name norma-run-"))
+	require.Equal(t, 1, countPrefix(calls, "docker rm -f norma-run-", "-build"))
+	require.Zero(t, countPrefix(calls, "terraform", ""), "VMs were created after the build was cancelled")
+}
+
 // testConfig is a run of one scenario from a minimal Norma tree.
 func testConfig(t *testing.T) Config {
 	t.Helper()
@@ -370,9 +390,10 @@ done
 `
 
 // fakeDocker records its calls and writes the norma binary into the
-// directory mounted at /out.
+// directory mounted at /out, after FAKE_BUILD_SLEEP seconds if set.
 const fakeDocker = `#!/bin/sh
 echo "docker $*" >> "$FAKE_DIR/calls"
+[ "$1" = run ] && [ -n "$FAKE_BUILD_SLEEP" ] && sleep "$FAKE_BUILD_SLEEP"
 prev=""
 for a in "$@"; do
   case "$prev:$a" in -v:*:/out) echo binary > "${a%:/out}/norma" ;; esac
