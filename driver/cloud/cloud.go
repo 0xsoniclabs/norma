@@ -38,6 +38,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,6 +61,17 @@ var (
 	teardownTimeout  = 20 * time.Minute
 	// gcloudCallTimeout bounds each call of the leftover check.
 	gcloudCallTimeout = 2 * time.Minute
+	// buildInContainer builds norma for the VMs in a Linux container. norma
+	// needs cgo, which Go turns off when it builds for another platform, so
+	// only a linux/amd64 machine builds it natively.
+	buildInContainer = runtime.GOOS != "linux" || runtime.GOARCH != "amd64"
+)
+
+// Docker volumes that keep the Go caches of builds in a container between
+// runs, which would otherwise build norma from scratch each time.
+const (
+	goBuildCacheVolume = "norma-cloud-go-build-cache"
+	goModCacheVolume   = "norma-cloud-go-mod-cache"
 )
 
 // collectTimeout and diskUsageTimeout bound collecting the results, so
@@ -138,7 +150,13 @@ type Config struct {
 // network afterwards, also when the run fails or is interrupted. It returns
 // the norma_data_* directories it collected, even when the run failed.
 func Run(ctx context.Context, cfg Config) (collected []string, err error) {
-	for _, tool := range []string{"terraform", "gcloud", "tar", "go"} {
+	tools := []string{"terraform", "gcloud", "tar"}
+	if buildInContainer {
+		tools = append(tools, "docker")
+	} else {
+		tools = append(tools, "go")
+	}
+	for _, tool := range tools {
 		if _, err := exec.LookPath(tool); err != nil {
 			return nil, fmt.Errorf("cloud runs need %s: %w", tool, err)
 		}
@@ -192,13 +210,11 @@ func (r *run) execute(ctx context.Context) error {
 	if err := os.MkdirAll(tfDir, 0o755); err != nil {
 		return err
 	}
-	slog.Info("building norma", "log", r.path("build.log"))
-	// ponytail: cgo links against this machine's glibc (norma needs 2.34,
-	// Debian 13 has 2.41) and only builds on linux/amd64; build in a
-	// golang:<ver>-trixie container if either stops holding.
-	build := exec.CommandContext(ctx, "go", "build", "-o", r.path("norma"), "./driver/norma")
-	build.Dir = r.cfg.Root
-	build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64")
+	slog.Info("building norma", "log", r.path("build.log"), "container", buildInContainer)
+	build, err := r.buildCommand(ctx)
+	if err != nil {
+		return err
+	}
 	if err := logged(build, r.path("build.log")); err != nil {
 		return fmt.Errorf("failed to build norma: %w", err)
 	}
@@ -436,8 +452,67 @@ func (r *run) waitReady(ctx context.Context, what, command string) error {
 func (r *run) upload(ctx context.Context, dir, path, remoteDir string, excludes ...string) error {
 	args := append([]string{"-C", dir}, excludes...)
 	local := exec.CommandContext(ctx, "tar", append(args, "-czf", "-", path)...)
+	// Keeps macOS tar from adding ._* files of extended attributes.
+	local.Env = append(os.Environ(), "COPYFILE_DISABLE=1")
 	remote := r.ssh(ctx, fmt.Sprintf("sudo mkdir -p %s %s && sudo tar -C %s -xzf -", remoteDir, remoteOut, remoteDir))
 	return pipe(local, remote)
+}
+
+// buildCommand builds norma for the VMs into the run's directory. cgo links
+// it against the glibc of the machine that builds it, so that machine needs
+// one no newer than the VMs' Debian 13 (2.41) and at least norma's 2.34. A
+// linux/amd64 caller builds it natively, with its warm build cache; any other
+// builds it in a Debian 13 Go container for linux/amd64.
+func (r *run) buildCommand(ctx context.Context) (*exec.Cmd, error) {
+	if !buildInContainer {
+		build := exec.CommandContext(ctx, "go", "build", "-o", r.path("norma"), "./driver/norma")
+		build.Dir = r.cfg.Root
+		build.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64")
+		return build, nil
+	}
+	image, err := goImage(r.cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	// The repository is mounted from another user's files, which git
+	// refuses to stamp the binary from; norma does not read the stamp.
+	name := r.name + "-build"
+	build := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", name, "--platform", "linux/amd64",
+		"-v", r.cfg.Root+":/src", "-v", r.dir+":/out",
+		"-v", goBuildCacheVolume+":/root/.cache/go-build",
+		"-v", goModCacheVolume+":/go/pkg/mod",
+		"-w", "/src", image,
+		"go", "build", "-buildvcs=false", "-o", "/out/norma", "./driver/norma")
+	// Killing the client leaves the container building on the daemon, and
+	// --rm removes it only once it exits, so remove it first.
+	build.Cancel = func() error {
+		cleanup, cancel := context.WithTimeout(context.Background(), buildCleanupTimeout)
+		defer cancel()
+		if out, err := exec.CommandContext(cleanup, "docker", "rm", "-f", name).CombinedOutput(); err != nil {
+			slog.Warn("failed to remove the build container", "name", name, "err", err, "output", string(out))
+		}
+		return build.Process.Kill()
+	}
+	// Nor does a killed client's output stream hold up the run.
+	build.WaitDelay = 5 * time.Second
+	return build, nil
+}
+
+// buildCleanupTimeout bounds the removal of an interrupted build container.
+const buildCleanupTimeout = 30 * time.Second
+
+// goImage names the Debian 13 Go image for the Go version of the go.mod in
+// root.
+func goImage(root string) (string, error) {
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return "", err
+	}
+	version := regexp.MustCompile(`(?m)^go (\d+\.\d+)`).FindSubmatch(mod)
+	if version == nil {
+		return "", fmt.Errorf("no go version in %s", filepath.Join(root, "go.mod"))
+	}
+	return "golang:" + string(version[1]) + "-trixie", nil
 }
 
 func (r *run) ssh(ctx context.Context, command string, sshFlags ...string) *exec.Cmd {

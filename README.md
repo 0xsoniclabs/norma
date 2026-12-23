@@ -188,10 +188,10 @@ short-lived GCP VMs, one per node:
 ```
 go run ./driver/norma run-cloud --project <project> [--tui] <file-or-dir>
 ```
-Norma builds itself on your machine (Linux on amd64), creates a VM for every
-node and one for the driver, copies the binary and your working tree to the
-driver VM (including uncommitted changes, which the Sonic images are built
-from), and runs `norma run --hosts` on it, with the node VMs as its hosts.
+Norma builds itself on your machine, creates a VM for every node and one for
+the driver, copies the binary and your working tree to the driver VM
+(including uncommitted changes, which the Sonic images are built from), and
+runs `norma run --hosts` on it, with the node VMs as its hosts.
 The driver starts each node on a VM of its own, which the node keeps when it
 restarts, and generates the load and monitors the nodes from inside the run's
 network, as it would locally. Your terminal is connected to the remote run:
@@ -252,8 +252,14 @@ Everything a run creates is deleted, however it ends:
   default).
   Remove it with `terraform -chdir=cloud-runs/<run-id>/tf destroy`.
 
+Norma needs cgo, so it builds natively only on Linux on amd64, the VMs'
+platform. Other machines, such as Macs, build it in a `golang:<version>-trixie`
+container for linux/amd64, which Docker runs under emulation; the Go caches
+are kept in Docker volumes, so only the first build is slow.
+
 Requirements:
 - `terraform` and `gcloud`;
+- Docker on machines that are not Linux on amd64;
 - two logins: `gcloud auth login` for SSH, and
   `gcloud auth application-default login` for Terraform;
 - the Compute Engine and IAP APIs enabled in the project
